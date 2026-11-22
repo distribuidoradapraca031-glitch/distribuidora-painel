@@ -545,7 +545,7 @@ def _p_put(ext, body):
         delta = round(float(body["estoque"]) - float(atual.get("ESTOQUE") or 0), 4)
         if abs(delta) >= 0.0005:
             _req("POST", f"/produto/{pid}/estoque/movimentar", {"tipo": "entrada" if delta > 0 else "saida", "qtde": abs(delta),
-                                                                "obs": "Acerto de estoque pelo painel"})
+                                                                "obs": body.get("obs_estoque") or "Acerto de estoque pelo painel"})
     _limpa()
     return {"code": 200, "status": "success", "data": {"id": ext}}
 

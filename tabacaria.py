@@ -163,6 +163,34 @@ def aplica(gc, baixas):
     return linhas
 
 
+OBS_ZERA = "Porção avulsa zerada: o estoque de verdade é o maço"
+
+
+def zera_porcoes(gc):
+    """Volta pra 0 o estoque das porções (picado, avulso, seda).
+
+    A porção nunca tem compra, mas o GestãoGPT desconta ela em toda venda, então o número só
+    afundava (PICADO PORTO FARIA em -356 e CIGARRO PICADO 1,00 em -290 no dia 22/11/2026) e
+    o dono achava que o cigarro não estava sendo descontado. Quem tem estoque é o maço, que
+    esta rotina baixa. A venda é lida pelas movimentações de VENDA, então este acerto manual
+    não entra na conta da baixa."""
+    zeradas = []
+    for pid in list(PORCOES) + AVULSO:
+        try:
+            d = gc.get(f"/produtos/{pid}").get("data")
+            d = d[0] if isinstance(d, list) else d
+            d = d.get("Produto", d) if isinstance(d, dict) else {}
+            atual = float(d.get("estoque") or 0)
+            if abs(atual) < 0.0005:
+                continue
+            gc.put(f"/produtos/{pid}", {"nome": d.get("nome"), "codigo_interno": d.get("codigo_interno"),
+                                        "estoque": "0", "obs_estoque": OBS_ZERA})
+            zeradas.append({"produto_id": pid, "nome": d.get("nome"), "antes": atual})
+        except Exception:
+            continue    # porção apagada ou fora do ar não pode travar a baixa do maço
+    return zeradas
+
+
 def rodar(gc, aplicar=False, dias=10, hoje=None):
     """Uma rodada completa. Só grava (estoque + estado) quando aplicar=True."""
     estado, controle_id = carrega_estado(gc)
@@ -177,9 +205,11 @@ def rodar(gc, aplicar=False, dias=10, hoje=None):
     if aplicar:
         salva_estado(gc, {"ate": maior or estado.get("ate"), "saldo": novo_saldo},
                      controle_id)
+    # depois do estado gravado: se zerar falhar, a baixa do maço já ficou registrada
+    zeradas = zera_porcoes(gc) if aplicar else []
 
     return {"vendas_novas": len(vendas), "porcoes": vendidas, "aplicado": aplicar,
-            "linhas": linhas, "baixas": baixas, "saldo": novo_saldo,
+            "linhas": linhas, "baixas": baixas, "saldo": novo_saldo, "zeradas": zeradas,
             "ate": maior or estado.get("ate"), "detalhe": detalhe}
 
 
