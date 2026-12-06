@@ -609,7 +609,8 @@ def _c_delete(k):
     for x in j.get("produtos") or []:
         _req("POST", f"/produto/{_pid(x['produto_id'])}/estoque/movimentar", {"tipo": "saida", "qtde": _un_linha(x), "obs": f"Desfaz compra nº {j.get('codigo')}"[:60]})
     for p in _lista("/pagamentos", {"data_inicio": "2026-01-01", "data_fim": "2027-12-31"}):
-        if p["descricao"] == f"Compra de nº {j.get('codigo')}":
+        # o texto pode ter o banco no fim: "Compra de nº 811120 (PIX Itaú)"
+        if re.match(rf"Compra de nº {re.escape(str(j.get('codigo')))}(\s|$)", p["descricao"] or ""):
             _delete(p["id"])
     regs = dict(_ctrl_ler())
     regs.pop(k, None)

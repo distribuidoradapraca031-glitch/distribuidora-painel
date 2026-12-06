@@ -1572,18 +1572,81 @@ def api_entrada():
     except Exception as e:
         return jsonify({"ok": False, "erro": str(e)[:200]}), 502
 
+# Banco sem Open Finance (Nubank, 06/12/2026): o saldo não fica parado no último informado.
+# Ele anda sozinho com o que o painel sabe que mexeu na conta depois disso: PIX pago por ela
+# (texto "PIX Nubank"), transferência do Itaú pra ela e transferência dela pro Itaú (as duas
+# vêm do extrato do Itaú, que o Open Finance lê).
+BANCOS_CALCULADOS = ("Nubank",)
+NUBANK_PRO_ITAU = "entrada no Itaú vinda da conta do Nubank"
+_SALDO_JA_RE = re.compile(r"#ja:([\d,]+)")
+
+def _ordem_id(rid):
+    """Ordem de criação: o registro do painel é i1, i2, ...; texto puro não serve (i1000 < i999)."""
+    s = str(rid or "")
+    n = s[1:] if s.startswith("i") else s
+    return int(n) if n.isdigit() else -1
+
+def _pago_no_banco(p, banco):
+    """PIX já pago por esse banco (vale o texto: "(PIX Nubank)")."""
+    d = p.get("descricao") or ""
+    return (str(p.get("liquidado")) == "1" and not _eh_interno(d)
+            and _banco_do_texto(d) == banco)
+
+def _movs_depois_do_saldo(pgs, banco, base):
+    """O que mexeu na conta depois do saldo guardado. Pagamento do mesmo dia do saldo que já
+    existia quando ele foi guardado está na lista #ja (já está dentro do saldo)."""
+    m = _SALDO_JA_RE.search(base.get("desc") or "")
+    ja = set(m.group(1).split(",")) if m else set()
+    base_n = _ordem_id(base["id"])
+    movs = []
+    for p in pgs:
+        ni = _ni_ler(p)
+        if ni:
+            if not ni["ignorado"] or "DISTRIBUIDORA DA PRACA" not in _ext_norm(ni["memo"]):
+                continue
+            if ni["motivo"] == NUBANK_PRO_ITAU:
+                sinal = -1                  # saiu do Nubank e entrou no Itaú
+            elif "transfer" in ni["motivo"].lower():
+                sinal = 1                   # PIX do Itaú pra conta da loja no Nubank
+            else:
+                continue
+            if ni["data"] > base["data"] or (ni["data"] == base["data"] and _ordem_id(ni["rid"]) > base_n):
+                movs.append({"data": ni["data"], "valor": round(sinal * ni["valor"], 2), "texto": ni["memo"][:60]})
+            continue
+        if not _pago_no_banco(p, banco):
+            continue
+        dl = (p.get("data_liquidacao") or "")[:10]
+        if dl > base["data"] or (dl == base["data"] and str(p.get("id")) not in ja):
+            v = round(_num(p.get("valor_total")) or _num(p.get("valor")), 2)
+            movs.append({"data": dl, "valor": -v, "texto": (p.get("descricao") or "")[:60]})
+    return movs
+
 def _saldos_bancos(pgs):
-    """Último saldo informado de cada banco: {banco: {saldo, data, origem, quando}}."""
+    """Saldo de cada banco: {banco: {saldo, data, origem, quando}}. Itaú = o último lido do
+    banco. Nubank = o último informado + o que mexeu nele depois (ver _movs_depois_do_saldo)."""
     out = {}
     for p in pgs:
         m = _SALDO_RE.match(p.get("descricao") or "")
         if not m or m.group(1) not in BANCOS:
             continue
         reg = {"saldo": round(float(m.group(2)), 2), "data": (p.get("data_competencia") or "")[:10],
-               "origem": m.group(3), "quando": p.get("cadastrado_em") or "", "id": p.get("id")}
+               "origem": m.group(3), "quando": p.get("cadastrado_em") or "", "id": p.get("id"),
+               "desc": p.get("descricao") or ""}
         atual = out.get(m.group(1))
-        if atual is None or (reg["data"], reg["quando"], str(reg["id"])) > (atual["data"], atual["quando"], str(atual["id"])):
+        if atual is None or ((reg["data"], reg["quando"], _ordem_id(reg["id"]))
+                             > (atual["data"], atual["quando"], _ordem_id(atual["id"]))):
             out[m.group(1)] = reg
+    for b in BANCOS_CALCULADOS:
+        base = out.get(b)
+        if not base:
+            continue
+        movs = _movs_depois_do_saldo(pgs, b, base)
+        if movs:
+            out[b] = dict(base, saldo=round(base["saldo"] + sum(x["valor"] for x in movs), 2),
+                          data=max([base["data"]] + [x["data"] for x in movs]), origem="calculado",
+                          base=base["saldo"], base_data=base["data"], movs=movs)
+    for reg in out.values():
+        reg.pop("desc", None)
     return out
 
 def _ultimo_extrato(pgs):
@@ -1600,8 +1663,17 @@ def _ultimo_extrato(pgs):
 def _grava_saldo(banco, v, data, origem):
     """Guarda um saldo do banco (registro só do painel). origem começando com "extrato" conta
     como extrato da semana conferido."""
+    desc = f"{SALDO_TAG} {banco} = {v:.2f} ({origem})"
+    if banco in BANCOS_CALCULADOS:
+        # o que esse banco já pagou nesse dia está dentro do saldo informado: guardo quais são,
+        # senão a conta automática desconta de novo
+        pgs = gcapi.get_all("/pagamentos", {"data_inicio": "2026-01-01", "data_fim": "2027-12-31"})
+        ja = sorted(str(p.get("id")) for p in pgs
+                    if _pago_no_banco(p, banco) and (p.get("data_liquidacao") or "")[:10] == data)
+        if ja:
+            desc += f" #ja:{','.join(ja)}"
     r = gcapi.post("/pagamentos", {
-        "descricao": f"{SALDO_TAG} {banco} = {v:.2f} ({origem})",
+        "descricao": desc,
         # o GestãoClick não aceita valor zero em todo lugar; o saldo de verdade é o da descrição
         "valor": f"{max(abs(v), 0.01):.2f}", "data_vencimento": data,
         "data_competencia": data, "liquidado": "0",
@@ -1754,8 +1826,12 @@ def api_como_esta():
                    {"nome": "Sobra de caixa", "valor": round(max(sob, 0), 2), "obs": ""}]
         for b in BANCOS:
             x = bancos.get(b)
+            obs = (f"saldo de {x['data'][8:10]}/{x['data'][5:7]}" if x else "saldo não informado")
+            if x and x.get("origem") == "calculado":
+                obs = (f"informado em {x['base_data'][8:10]}/{x['base_data'][5:7]} "
+                       f"+ {len(x['movs'])} lançamento{'s' if len(x['movs']) > 1 else ''} depois")
             lugares.append({"nome": b, "valor": x["saldo"] if x else None,
-                            "obs": (f"saldo de {x['data'][8:10]}/{x['data'][5:7]}" if x else "saldo não informado"),
+                            "obs": obs,
                             "data": x["data"] if x else None})
         total = round(sum(l["valor"] or 0 for l in lugares), 2)
         # contas em aberto (as mesmas do mapa da aba Contas)
@@ -2133,7 +2209,8 @@ def _ext_classifica(ctx, l):
     """O que fazer com uma saída do extrato. Ordem: marca gravada → Não identificado de
     antes → já lançado → conta aberta (menos PIX pro sócio) → não é gasto → pago em dinheiro
     (dúvida) → retirada do Victor/Igor → Não identificado."""
-    livres = [x for x in ctx["nis"] if x["rid"] not in ctx["nis_usados"]]
+    livres = [x for x in ctx["nis"] if x["rid"] not in ctx["nis_usados"]
+              and x["motivo"] != NUBANK_PRO_ITAU]      # esse é ENTRADA no Itaú, nunca uma saída
     p = ctx["marcas"].get(l["id"])
     if p is not None and str(p.get("id")) not in ctx["usados"]:
         ctx["usados"].add(str(p.get("id")))
@@ -2637,6 +2714,26 @@ def _pluggy_saldo(nb, v, data):
         return
     _grava_saldo(nb, v, data, "extrato open finance")
 
+def _registra_vindo_do_nubank(nb, linhas):
+    """PIX que ENTROU no Itaú vindo da conta da loja no Nubank (05/12/2026: o dono passou o
+    saldo todo pro Itaú pra pagar o Varejão). Guarda uma vez, pela marca da linha, pra conta
+    do Nubank descontar sozinha. A saída do Itaú pro Nubank já fica guardada pela conciliação."""
+    if nb != "Itaú":
+        return
+    entradas = [l for l in linhas if l["valor"] > 0 and "DISTRIBUIDORA DA PRACA" in _ext_norm(l["memo"])]
+    if not entradas:
+        return
+    pgs = gcapi.get_all("/pagamentos", {"data_inicio": "2026-01-01", "data_fim": "2027-12-31"})
+    marcas = {m.group(1) for p in pgs for m in [EXT_MARCA_RE.search(p.get("descricao") or "")] if m}
+    novas = 0
+    for l in entradas:
+        if l["id"] not in marcas:
+            _ni_cria(nb, l, motivo=NUBANK_PRO_ITAU)
+            marcas.add(l["id"])
+            novas += 1
+    if novas:
+        _invalida("como_esta", "saldos_bancos")
+
 def _pluggy_sincroniza(dias=PLUGGY_DIAS, simular=False, rodadas=8):
     """Lê o banco e concilia. Em segundo plano roda até acabar (rodadas); no botão, uma ou
     duas rodadas e a tela chama de novo."""
@@ -2648,6 +2745,11 @@ def _pluggy_sincroniza(dias=PLUGGY_DIAS, simular=False, rodadas=8):
     with _ext_trava:
         for nb, b in lido.items():
             banco = next(k for k, v in BANCOS_EXTRATO.items() if v == nb)
+            if not simular:
+                try:
+                    _registra_vindo_do_nubank(nb, b["linhas"])
+                except Exception as e:
+                    print(f"[open finance] entrada vinda do Nubank: {e}", flush=True)
             feitos = {}
             for _ in range(1 if simular else max(rodadas, 1)):
                 r = _ext_concilia(banco, nb, b["linhas"], simular=simular)
@@ -3575,7 +3677,9 @@ def api_compra():
                     continue
                 usados.add(str(alvo.get("id")))
                 pot = POTES.get(f)
-                corpo = {"descricao": _marca_rp(alvo.get("descricao"), f), "valor": f"{v:.2f}",
+                # o banco escolhido (PIX Itaú / PIX Nubank) vai escrito no lançamento: é o
+                # texto que diz de qual conta saiu (sem isso tudo ficava "PIX", 06/12/2026)
+                corpo = {"descricao": _com_banco(_marca_rp(alvo.get("descricao"), f), f), "valor": f"{v:.2f}",
                          "data_vencimento": (parte.get("vencimento") or data)[:10],
                          "data_competencia": data, "plano_contas_id": "33015669"}
                 if f == "Boleto":
