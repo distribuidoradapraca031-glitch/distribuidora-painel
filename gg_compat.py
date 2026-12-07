@@ -256,6 +256,21 @@ def _shape(p, tipo):
             "cadastrado_em": (k.get("DATA_LANC") or venc)[:10], "_conta": k.get("ID")}
 
 
+_FATURA_PEDIDO = re.compile(r"PEDIDO VENDA (\d+)")
+
+
+def pedido_da_conta(k):
+    """Número da venda de uma conta a receber (a conta solta ou o CONTA de dentro da parcela).
+
+    Desde 05/12/2026 o GestãoGPT grava o ID_PEDIDO da conta 1 a 3 números ABAIXO da venda
+    certa (quase sempre 2): o fiado mostrava produtos de outra pessoa, a forma de pagamento
+    de cada venda saía trocada e o robô do app parava depois de emitir o pedido, sem dar a
+    conta como recebida. O número certo continua no texto da fatura ("PEDIDO VENDA 3285"),
+    conferido em 60 de 60 contas. O ID_PEDIDO só vale quando a fatura não traz número."""
+    m = _FATURA_PEDIDO.search((k or {}).get("FATURA") or "")
+    return int(m.group(1)) if m else (k or {}).get("ID_PEDIDO")
+
+
 def _visivel(p):
     k = p.get("CONTA") or {}
     if (k.get("ORIGEM") or "").strip() == "CLI" or k.get("ID_PEDIDO"):
@@ -418,7 +433,7 @@ def _vendas(params):
     for p in parc:
         k = p.get("CONTA") or {}
         if k.get("ID_PEDIDO"):
-            por.setdefault(k["ID_PEDIDO"], []).append(p)
+            por.setdefault(pedido_da_conta(k), []).append(p)
     saque = saque_por_pedido(peds)
     for v in peds:
         if not v.get("EMITIDO"):

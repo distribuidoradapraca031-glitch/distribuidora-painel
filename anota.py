@@ -187,9 +187,22 @@ def _lanca_ggpt(ref, oid, det, produtos, descontos, frete, total, pagamentos):
         gg._req("DELETE", f"/pedido/{r['ID']}")
         raise
     contas = gg._todas(f"/conta?tipo=receber&status=aberto&documento=ANOTA-{ref}")
-    conta = next(k for k in contas if k.get("ID_PEDIDO") == r["ID"])
-    parc = gg._req("GET", f"/conta/{conta['ID']}")["parcelas"][0]
-    hoje = datetime.now(BRT).strftime("%Y-%m-%d")
+    # pelo nº da fatura: desde 05/12/2026 o ID_PEDIDO da conta vem 1 a 3 abaixo e o next()
+    # antigo parava aqui, deixando o pedido emitido sem forma de pagamento e sem receber
+    conta = next((k for k in contas if gg.pedido_da_conta(k) == r["ID"]), None)
+    if conta is None and len(contas) == 1:
+        conta = contas[0]          # o documento ANOTA-<nº> já é só deste pedido
+    if conta is None:
+        raise RuntimeError(f"pedido {r['ID']} emitido, mas não achei a conta dele pra dar o pagamento")
+    recebe_conta(conta["ID"], pagamentos, datetime.now(BRT).strftime("%Y-%m-%d"))
+    return r["ID"]
+
+
+def recebe_conta(conta_id, pagamentos, hoje):
+    """Dá a conta do pedido do app como recebida, com a forma que o cliente pagou no app
+    (dinheiro cai na gaveta, PIX e cartão no banco). Mais de uma forma = uma parcela por forma."""
+    parc = gg._req("GET", f"/conta/{conta_id}")["parcelas"][0]
+    conta = {"ID": conta_id}
     for i, w in enumerate(pagamentos):
         pg = w["pagamento"]
         cc, forma = _CC_FORMA.get(pg["forma_pagamento_id"], (1, "DEPOSITO"))
@@ -204,7 +217,6 @@ def _lanca_ggpt(ref, oid, det, produtos, descontos, frete, total, pagamentos):
                                                                    "forma_pagto": forma, "obsparcela": pg["observacao"][:50]})
             gg._req("POST", f"/conta-parcela/{n['ID']}/baixar", {"data_pagto": hoje, "id_conta_corrente": cc})
     gg._limpa()
-    return r["ID"]
 
 
 def rodar(post=True, dias=3):

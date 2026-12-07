@@ -3166,7 +3166,7 @@ def api_hoje():
             f = {"dinheiro": 0.0, "pix": 0.0, "cartao": 0.0}
             for p in _ggpt_todas("/conta-parcela?status=pago"):
                 k = p.get("CONTA") or {}
-                if k.get("ID_PEDIDO") in ids:
+                if k.get("ID_PEDIDO") and gcapi.pedido_da_conta(k) in ids:
                     nome = _sem_acento_up(p.get("FORMAPAGTO") or "")
                     if "CONTA" in nome:      # fiado pago no mesmo dia: a forma continua "Conta", não é cartão
                         continue
@@ -4809,6 +4809,10 @@ def _ggpt_pedido(pid):
     _ggpt_ped[pid] = (time.time(), p)
     return p
 
+# a conta aponta pra venda errada desde 05/12/2026 (ver gg_compat.pedido_da_conta): no fiado
+# a venda de um cliente aparecia com os produtos de outra venda
+_pedido_da_conta = gcapi.pedido_da_conta
+
 @app.route("/api/fiado/cliente/<int:cid>")
 @login_required
 def api_fiado_compras(cid):
@@ -4822,8 +4826,9 @@ def api_fiado_compras(cid):
             c = {"data": (k.get("DATA_LANC") or "")[:10], "hora": "", "tipo": "outro", "itens": [],
                  "texto": (k.get("FATURA") or "").strip(), "total": round(_num(k.get("VALOR")), 2),
                  "deve": round(_num(k.get("VALOR_EM_ABERTO")), 2)}
-            if k.get("ID_PEDIDO"):
-                p = _ggpt_pedido(k["ID_PEDIDO"])
+            pid = _pedido_da_conta(k) if k.get("ID_PEDIDO") else None
+            if pid:
+                p = _ggpt_pedido(pid)
                 d = p.get("DATA") or ""      # vem com "Z" mas já é hora de Brasília: não converter
                 c.update(tipo="venda", numero=p.get("NUMERO"), data=d[:10] or c["data"], hora=d[11:16],
                          total=round(_num(p.get("TOTAL")) or c["total"], 2),   # parte pode ter sido paga na hora

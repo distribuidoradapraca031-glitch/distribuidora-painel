@@ -105,7 +105,7 @@ def atualiza(anota_mod, gravar=True):
                 ref = k["REFBUSCA"][6:]
                 dia, total, cid = (k.get("DATA_EMIS") or "")[:10], float(k.get("VALOR") or 0), ""
                 try:
-                    obs = gg._req("GET", f"/pedido/{k['ID_PEDIDO']}").get("OBS") or ""
+                    obs = gg._req("GET", f"/pedido/{gg.pedido_da_conta(k)}").get("OBS") or ""
                     m = re.search(r"\(([0-9a-f]{24})\)", obs)
                     det = {}
                     if m:
