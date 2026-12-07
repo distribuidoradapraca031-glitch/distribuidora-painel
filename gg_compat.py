@@ -54,6 +54,24 @@ _ctrl = {"ids": None}
 _ctrl_txt = {}
 
 
+ERRO_DELES = (500, 502, 503, 504)
+ESPERAS_ERRO = (2, 4, 6)    # segundos entre as tentativas de uma leitura que deu erro do lado deles
+_fora = {"ate": 0.0}
+
+
+def tenta_de_novo(metodo, code, ja_tentou):
+    """Leitura que voltou erro do servidor do GestãoGPT tenta de novo (07/12/2026: das 9h20 às 9h24
+    eles deram 500 em todo /produto e o painel inteiro caiu junto). Gravação NUNCA repete. Quando as
+    3 tentativas falham, passa 60 s sem repetir: numa queda longa cada tela falha logo, sem esperar."""
+    if metodo != "GET" or code not in ERRO_DELES or time.time() < _fora["ate"]:
+        return False
+    if ja_tentou >= len(ESPERAS_ERRO):
+        _fora["ate"] = time.time() + 60
+        return False
+    time.sleep(ESPERAS_ERRO[ja_tentou])
+    return True
+
+
 def _req(metodo, caminho, corpo=None):
     h = {"Authorization": "Bearer " + _tok("GESTAOGPT_TOKEN"), "Accept": "application/json",
          "User-Agent": "DistribuidoraPraca031/1.0"}     # o Cloudflare deles barra o do Python
@@ -61,20 +79,28 @@ def _req(metodo, caminho, corpo=None):
         h["Content-Type"] = "application/json"          # DELETE com Content-Type volta 400
     req = urllib.request.Request(API + caminho, method=metodo, headers=h,
                                  data=json.dumps(corpo).encode() if corpo is not None else None)
-    for _ in range(4):
+    limitado = com_erro = 0
+    while True:
         try:
             with urllib.request.urlopen(req, timeout=60) as r:
-                return json.load(r)
+                out = json.load(r)
+            _fora["ate"] = 0.0
+            return out
         except urllib.error.HTTPError as e:
             if e.code == 429 and metodo == "GET":
+                limitado += 1
+                if limitado >= 4:
+                    raise RuntimeError("o GestãoGPT está limitando as leituras agora") from None
                 time.sleep(int(e.headers.get("RateLimit-Reset") or 15) + 1)
+                continue
+            if tenta_de_novo(metodo, e.code, com_erro):
+                com_erro += 1
                 continue
             try:
                 msg = json.load(e).get("message")
             except Exception:
                 msg = None
             raise RuntimeError(msg or f"o GestãoGPT respondeu {e.code} em {caminho.split('?')[0]}") from None
-    raise RuntimeError("o GestãoGPT está limitando as leituras agora")
 
 
 def _todas(caminho):

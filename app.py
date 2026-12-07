@@ -4728,17 +4728,24 @@ def _ggpt_req(metodo, caminho, corpo=None):
         h["Content-Type"] = "application/json"
     req = urllib.request.Request(GGPT_API + caminho, method=metodo, headers=h,
                                  data=_json.dumps(corpo).encode() if corpo is not None else None)
-    try:
-        with urllib.request.urlopen(req, timeout=60) as r:
-            return _json.load(r)
-    except urllib.error.HTTPError as e:
+    com_erro = 0
+    while True:
         try:
-            j = _json.load(e)
-            msg = j.get("message") or (f"o sistema novo recusou o formato do que mandei pra {caminho.split('?')[0]}"
-                                       if j.get("type") == "validation" else None)
-        except Exception:
-            msg = None
-        raise RuntimeError(msg or f"o sistema novo respondeu {e.code} em {caminho.split('?')[0]}") from None
+            with urllib.request.urlopen(req, timeout=60) as r:
+                out = _json.load(r)
+            gcapi._fora["ate"] = 0.0
+            return out
+        except urllib.error.HTTPError as e:
+            if gcapi.tenta_de_novo(metodo, e.code, com_erro):    # leitura com erro deles: espera e repete
+                com_erro += 1
+                continue
+            try:
+                j = _json.load(e)
+                msg = j.get("message") or (f"o sistema novo recusou o formato do que mandei pra {caminho.split('?')[0]}"
+                                           if j.get("type") == "validation" else None)
+            except Exception:
+                msg = None
+            raise RuntimeError(msg or f"o sistema novo respondeu {e.code} em {caminho.split('?')[0]}") from None
 
 def _ggpt_todas(caminho):
     out, page = [], 1
