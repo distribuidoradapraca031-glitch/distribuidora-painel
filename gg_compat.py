@@ -678,10 +678,108 @@ def _forn_post(body):
     return {"code": 200, "status": "success", "data": {"id": fid, "nome": nome}}
 
 
+# Movimentações de estoque lendo só as NOVAS (07/12/2026). O GestãoGPT devolve da mais nova pra
+# mais velha e ignora o filtro de data: ler tudo eram ~93 páginas de 1 s, a tela que precisava
+# passava dos 120 s e caía (WORKER TIMEOUT), e toda gravação (_limpa) obrigava a ler tudo de novo.
+# Agora lê da página 1 até chegar numa movimentação que já conhece. A lista inteira só é relida
+# pelo motor (segundo plano): a cada 6 h ou quando a contagem não bate (apagaram alguma). A cópia
+# fica num arquivo em /tmp: o processo do motor e o da tela (gunicorn) aproveitam um do outro.
+MOVS_ARQ = os.path.join(os.environ.get("TMPDIR") or "/tmp", "ggpt_movs.json")
+MOVS_COMPLETA_H = 6
+_movs = {"itens": {}, "completa_em": 0.0, "arq_mtime": 0.0, "nao_bate": False}
+_movs_lock = threading.Lock()
+
+
+def _movs_lock_novo():
+    # o worker da tela nasce de um fork do processo do motor; se o fork pegar o motor no meio de
+    # uma leitura, o worker herdaria a trava fechada pra sempre
+    global _movs_lock
+    _movs_lock = threading.Lock()
+
+
+os.register_at_fork(after_in_child=_movs_lock_novo)
+
+
+def _movs_do_arquivo():
+    """Pega a cópia do outro processo quando ela veio de uma leitura completa mais nova."""
+    try:
+        mt = os.path.getmtime(MOVS_ARQ)
+        if mt == _movs["arq_mtime"]:
+            return
+        with open(MOVS_ARQ) as f:
+            d = json.load(f)
+        _movs["arq_mtime"] = mt
+        if d.get("completa_em", 0) > _movs["completa_em"]:
+            _movs["itens"] = {m["ID"]: m for m in d["itens"]}
+            _movs["completa_em"] = d["completa_em"]
+            _movs["nao_bate"] = False
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+
+
+def _movs_pro_arquivo():
+    tmp = f"{MOVS_ARQ}.{os.getpid()}"
+    try:
+        with open(tmp, "w") as f:
+            json.dump({"completa_em": _movs["completa_em"], "itens": list(_movs["itens"].values())}, f)
+        os.replace(tmp, MOVS_ARQ)
+        _movs["arq_mtime"] = os.path.getmtime(MOVS_ARQ)
+    except OSError:
+        pass
+
+
+def _movs_completa():
+    _movs["itens"] = {m["ID"]: m for m in _todas("/estoque/movimentacoes")}
+    _movs["completa_em"] = time.time()
+    _movs["nao_bate"] = False
+    _movs_pro_arquivo()
+
+
+def _movs_novas():
+    """Lê da página 1 até a primeira página que tem movimentação já conhecida (quase sempre 1 página)."""
+    novas, page, total = {}, 1, None
+    while True:
+        j = _req("GET", f"/estoque/movimentacoes?count=100&page={page}")
+        itens = j.get("items") or []
+        total = j.get("total")
+        for m in itens:
+            novas[m["ID"]] = m          # a página 1 é sempre relida: pega também o que mudou nela
+        if not itens or any(m["ID"] in _movs["itens"] for m in itens):
+            break
+        page += 1
+    _movs["itens"].update(novas)
+    _movs["nao_bate"] = total is None or len(_movs["itens"]) != total
+    _movs_pro_arquivo()
+
+
+def movimentacoes():
+    """Todas as movimentações de estoque. A tela nunca relê a lista inteira, só na primeira vez
+    depois que o serviço sobe e ainda não há cópia nenhuma."""
+    with _movs_lock:
+        _movs_do_arquivo()
+        if _movs["itens"]:
+            _movs_novas()
+        else:
+            _movs_completa()
+        return list(_movs["itens"].values())
+
+
+def movimentacoes_motor():
+    """Volta do motor: deixa a cópia em dia. Relê tudo se passou de 6 h ou se a contagem não bate."""
+    with _movs_lock:
+        _movs_do_arquivo()
+        if _movs["itens"] and time.time() - _movs["completa_em"] < MOVS_COMPLETA_H * 3600:
+            _movs_novas()
+            if not _movs["nao_bate"]:
+                return False
+        _movs_completa()
+        return True
+
+
 def movs_venda():
     """Saídas de venda (caixa e delivery) desde a virada, em ordem. Cancelou, entra negativo. A receita
     sai como Saida da venda, entre a saída do composto e a "Entrada Produto Composto" dele: fica de fora."""
-    movs = sorted(_guarda("movs", 300, lambda: _todas("/estoque/movimentacoes")), key=lambda m: m["ID"])
+    movs = sorted(_guarda("movs", 60, movimentacoes), key=lambda m: m["ID"])
     ingrediente = set()
     for i, m in enumerate(movs):
         if m.get("ORIGEM") == "Produto Composto":

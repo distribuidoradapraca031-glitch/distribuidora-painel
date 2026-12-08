@@ -5403,6 +5403,22 @@ _sync = {"ultimo": None, "em": 0.0, "rodando": False}
 _sync_lock = threading.Lock()
 
 
+def _trava_robo():
+    """Trava entre processos: o motor roda no processo principal do gunicorn e o botão "puxar
+    agora" / a abertura do painel no worker; o _sync_lock só vale dentro de um processo. Desde
+    07/12/2026 o robô também termina recebimento que ficou pela metade, e dois processos fazendo
+    isso juntos dariam baixa duas vezes. lockf (e não flock) porque não passa pro filho no fork,
+    e o sistema solta sozinho se o processo morrer. Devolve o arquivo aberto, ou None se ocupado."""
+    import fcntl
+    f = open(os.path.join(os.environ.get("TMPDIR") or "/tmp", "robo_anota.lock"), "w")
+    try:
+        fcntl.lockf(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return f
+    except OSError:
+        f.close()
+        return None
+
+
 def _sync_anota(forcar=False):
     """Puxa os pedidos novos. Respeita o intervalo (o painel chama a cada abertura)."""
     if anota is None:
@@ -5414,18 +5430,32 @@ def _sync_anota(forcar=False):
         if not forcar and _sync["em"] and time.time() - _sync["em"] < SYNC_INTERVALO:
             return _sync["ultimo"]
         _sync["rodando"] = True
+    trava = None
     try:
+        trava = _trava_robo()
+        if trava is None:              # o outro processo (motor ou tela) está rodando agora
+            _sync["rodando"] = False
+            return _sync["ultimo"] or {"ok": True, "novos": [], "rodando": True}
         r = anota.rodar(post=True)
     except Exception as e:
         r = {"ok": False, "quando": time.strftime("%d/%m/%Y %H:%M"), "novos": [],
              "pendentes": [], "erros": [{"ref": "-", "erro": str(e)[:200]}]}
     finally:
         _sync["rodando"] = False
+        if trava is not None:
+            trava.close()              # fechar solta a trava
     _sync["ultimo"], _sync["em"] = r, time.time()
-    if r.get("novos"):                 # venda nova muda faturamento, caixa e delivery
+    if r.get("novos") or r.get("terminados"):   # venda nova / recebida muda faturamento, caixa e delivery
         _invalida("hoje_deliv", "delivery", "hoje", "resumo", "fech_hoje",
                   "fechamentos_7", "fechamentos_12", "fechamentos_31")
     return r
+
+
+def _movs_em_dia():
+    """Deixa a cópia das movimentações de estoque em dia aqui no fundo, pra tela não precisar
+    ler as ~93 páginas (ver gg_compat.movimentacoes)."""
+    if gcapi.movimentacoes_motor():
+        print(f"[motor] movimentações relidas por inteiro ({len(gcapi._movs['itens'])})", flush=True)
 
 
 def _sync_loop():
@@ -5438,7 +5468,7 @@ def _sync_loop():
     volta = 0
     while True:
         volta += 1
-        for tarefa in (_sync_anota, _clientes_do_dia, _graficos_do_dia, _notas_do_dia):
+        for tarefa in (_sync_anota, _movs_em_dia, _clientes_do_dia, _graficos_do_dia, _notas_do_dia):
             try:
                 tarefa()
             except Exception as e:     # uma tarefa quebrada não pode parar as outras
@@ -5872,6 +5902,45 @@ def api_pendencias():
         itens.sort(key=lambda x: -x["peso"])
         return {"itens": itens, "gerado_em": time.strftime("%d/%m/%Y %H:%M")}
     return jsonify(cached("pendencias", 120, build))
+
+
+# ---- DESPERTADOR (07/12/2026) ----
+# O plano grátis do Render desliga o serviço depois de 15 min sem ninguém acessar. Desligado, o
+# motor para: pedido do app que chegava de noite ficava sem baixa (24/11 a 05/12, 37 pedidos) e
+# quem abria o painel de manhã esperava ele acordar. O próprio painel se chama pela URL pública a
+# cada 5 min, o que conta como visita. Um serviço ligado o mês inteiro = 744 h, cabe nas 750 h
+# grátis do Render (se um dia criar OUTRO serviço grátis lá, as horas não fecham).
+# RENDER_EXTERNAL_URL o Render põe sozinho; no Mac ela não existe e o despertador não liga.
+ACORDADO_URL = (os.environ.get("RENDER_EXTERNAL_URL") or "").rstrip("/")
+ACORDADO_INTERVALO = 300
+
+
+@app.route("/ping")
+def ping():
+    return "ok", 200, {"Content-Type": "text/plain", "Cache-Control": "no-store"}
+
+
+def _acordado_loop():
+    import urllib.request
+    print(f"[despertador] ligado no processo {os.getpid()}: chama {ACORDADO_URL}/ping a cada "
+          f"{ACORDADO_INTERVALO // 60} min", flush=True)
+    falhas = 0
+    while True:
+        time.sleep(ACORDADO_INTERVALO)
+        try:
+            req = urllib.request.Request(ACORDADO_URL + "/ping", headers={"User-Agent": "DistribuidoraPraca031/despertador"})
+            with urllib.request.urlopen(req, timeout=60) as r:
+                r.read()
+            if falhas:
+                print(f"[despertador] voltou a responder depois de {falhas} falha(s)", flush=True)
+            falhas = 0
+        except Exception as e:      # tela ocupada ou rede: tenta de novo na próxima
+            falhas += 1
+            print(f"[despertador] falhou ({falhas}): {str(e)[:120]}", flush=True)
+
+
+if ACORDADO_URL:
+    threading.Thread(target=_acordado_loop, daemon=True).start()
 
 
 if anota is not None and os.environ.get("SYNC_ANOTA", "1") == "1":

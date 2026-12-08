@@ -162,9 +162,27 @@ def ja_importados():
 _CC_FORMA = {"6055919": (2, "DINHEIRO"), "6055931": (1, "DEPOSITO"), "6055920": (1, "CARTAO"), "6055921": (1, "CARTAO")}
 
 
-def _lanca_ggpt(ref, oid, det, produtos, descontos, frete, total, pagamentos):
+def rascunhos_abertos():
+    """{nº do app: pedido} dos pedidos do app que foram criados no GestãoGPT mas NÃO emitiram.
+    05/12 e 07/12/2026: a emissão falhou, o rascunho não foi apagado e a rodada seguinte criou
+    OUTRO pedido igual (o dedupe olha a conta, que só nasce na emissão). Achando o rascunho,
+    o robô emite ele em vez de criar mais um."""
+    hoje = datetime.now(BRT).date()
+    ini = (hoje - timedelta(days=DIAS_JANELA)).isoformat()
+    out = {}
+    for p in gg._todas(f"/pedido?situacao=todos&pdv=todos&data_de={ini}&data_ate={hoje.isoformat()}"):
+        if p.get("PDV") or p.get("EMITIDO"):
+            continue
+        ref = (gg._req("GET", f"/pedido/{p['ID']}").get("PEDIDOCLIENTE") or "").strip()
+        if ref.startswith("ANOTA-"):
+            out.setdefault(ref[6:], p["ID"])
+    return out
+
+
+def _lanca_ggpt(ref, oid, det, produtos, descontos, frete, total, pagamentos, rascunho=None):
     """Pedido do app -> pedido emitido no GestãoGPT (baixa estoque e gera a conta) -> recebido.
-    Nunca repete: qualquer erro depois de criar deixa o nº no REFBUSCA e o pedido não volta."""
+    Nunca repete: qualquer erro depois de criar deixa o nº no REFBUSCA e o pedido não volta.
+    rascunho = pedido desse nº que ficou criado sem emitir numa rodada anterior: emite ele."""
     itens, resto = [], round(descontos, 2)
     for w in produtos:
         p = w["produto"]
@@ -178,13 +196,22 @@ def _lanca_ggpt(ref, oid, det, produtos, descontos, frete, total, pagamentos):
         if corte > 0:
             item["valorunit_desc"] = round((q * u - corte) / q, 4)
         itens.append(item)
-    r = gg._req("POST", "/pedido", {"id_cliente": GG_CONSUMIDOR, "condpagto": "A VISTA", "pedidocliente": f"ANOTA-{ref}",
-                                    "valor_frete": round(frete, 2), "itens": itens,
-                                    "obs": f"Importado do Anota AI — pedido #{ref} ({oid}), canal {det.get('from')}/{det.get('salesChannel')}"})
+    if rascunho:
+        r = {"ID": rascunho}
+    else:
+        r = gg._req("POST", "/pedido", {"id_cliente": GG_CONSUMIDOR, "condpagto": "A VISTA", "pedidocliente": f"ANOTA-{ref}",
+                                        "valor_frete": round(frete, 2), "itens": itens,
+                                        "obs": f"Importado do Anota AI — pedido #{ref} ({oid}), canal {det.get('from')}/{det.get('salesChannel')}"})
     try:
         gg._req("POST", f"/pedido/{r['ID']}/emitir", {})
-    except Exception:       # sem emitir não há conta com o nº: cancela, senão a próxima rodada duplica
-        gg._req("DELETE", f"/pedido/{r['ID']}")
+    except Exception:
+        # sem emitir não há conta com o nº. Pedido novo: tenta apagar. Se nem apagar der, ele fica
+        # como rascunho e a próxima rodada emite ESTE (rascunhos_abertos), sem criar outro igual
+        if not rascunho:
+            try:
+                gg._req("DELETE", f"/pedido/{r['ID']}")
+            except Exception:
+                pass
         raise
     contas = gg._todas(f"/conta?tipo=receber&status=aberto&documento=ANOTA-{ref}")
     # pelo nº da fatura: desde 05/12/2026 o ID_PEDIDO da conta vem 1 a 3 abaixo e o next()
@@ -219,6 +246,65 @@ def recebe_conta(conta_id, pagamentos, hoje):
     gg._limpa()
 
 
+def termina_recebimentos(ah, pmap, res, dias=3):
+    """Pedido do app que foi emitido mas ficou SEM receber: termina o que faltou.
+    07/12/2026 18h47 (#3448): o GestãoGPT falhou na baixa depois do pedido emitido; como gravação
+    nunca repete, a conta ficou aberta e a rodada seguinte não volta em pedido já lançado. Agora
+    toda rodada procura conta ANOTA- em aberto dos últimos dias e dá a baixa com a forma do app,
+    na data do pedido, e devolve o Jack Power do copão com Red Bull/Monster (passo que vinha depois).
+    Só mexe em conta com 1 parcela, ainda sem nada pago, cuja venda é mesmo esse pedido do app e
+    cujo total bate com o pagamento do app. Qualquer outra coisa vira aviso no painel."""
+    ini = (datetime.now(BRT).date() - timedelta(days=dias)).isoformat()
+    contas = [k for k in gg._todas(f"/conta?tipo=receber&status=aberto&data_venc_inicio={ini}")
+              if (k.get("REFBUSCA") or "").startswith("ANOTA-") and (k.get("DATA_LANC") or "")[:10] >= ini
+              and float(k.get("VALOR_EM_ABERTO") or 0) > 0.001]
+    for k in sorted(contas, key=lambda k: k["ID"]):
+        ref = k["REFBUSCA"][6:]
+        try:
+            n = gg.pedido_da_conta(k)
+            ped = gg._req("GET", f"/pedido/{n}")
+            if (ped.get("PEDIDOCLIENTE") or "").strip() != k["REFBUSCA"]:
+                raise RuntimeError(f"a venda {n} não é desse pedido do app")
+            m = re.search(r"\(([0-9a-f]{24})\)", ped.get("OBS") or "")
+            if not m:
+                raise RuntimeError("venda sem o código do Anota na observação")
+            det = _http("GET", GW + f"/api-old/partnerauth/v2/ping/get/{m.group(1)}", headers=ah).get("info") or {}
+            if str(det.get("shortReference") or "") != ref:
+                raise RuntimeError("o Anota devolveu outro pedido")
+            criado = det.get("createdAt") or ""
+            dia = (datetime.fromisoformat(criado.replace("Z", "+00:00")).astimezone(BRT).strftime("%Y-%m-%d")
+                   if criado else (k.get("DATA_LANC") or "")[:10])
+            pags = []
+            for p in det.get("payments", []):
+                fid, _ = payment_forma(p)
+                if not fid:
+                    raise RuntimeError(f"forma de pagamento desconhecida: {p.get('code') or p.get('name')}")
+                pags.append({"pagamento": {"valor": round(float(p.get("value") or 0), 2), "forma_pagamento_id": fid,
+                                           "observacao": f"Anota AI: {p.get('code') or p.get('name')}"}})
+            soma = round(sum(p["pagamento"]["valor"] for p in pags), 2)
+            if not pags or abs(soma - float(k.get("VALOR") or 0)) > 0.02:
+                raise RuntimeError(f"o pagamento do app ({soma:.2f}) não bate com a conta ({k.get('VALOR')})")
+            parcelas = gg._req("GET", f"/conta/{k['ID']}")["parcelas"]
+            if len(parcelas) != 1 or parcelas[0].get("SITUACAO") == "paga" or parcelas[0].get("DATA_PAGTO"):
+                raise RuntimeError("a conta já tem parte paga ou mais de uma parcela: conferir na mão")
+            recebe_conta(k["ID"], pags, dia)
+            print(f"[robô] #{ref}: recebimento que tinha ficado pela metade terminado (conta {k['ID']})", flush=True)
+            res.setdefault("terminados", []).append({"ref": ref, "venda": n, "total": soma})
+            for it in det.get("items", []):
+                extras = [sub.get("name") or sub.get("title") or "energético"
+                          for sub in it.get("subItems") or [] if _energetico_pago(sub)]
+                mp = pmap.get(norm(it.get("name") or ""))
+                if extras and mp and mp.get("gc_id"):
+                    try:
+                        _devolve_jack_power(ref, mp["gc_id"], float(it.get("quantity") or 1) * (mp.get("mult") or 1),
+                                            " e ".join(str(x) for x in extras))
+                    except Exception as e:
+                        res["erros"].append({"ref": ref, "erro": "recebido, mas o Jack Power do copão com "
+                                             f"Red Bull/Monster não voltou pro estoque: {str(e)[:100]}"})
+        except Exception as e:
+            res["erros"].append({"ref": ref, "erro": f"venda lançada, mas ficou sem receber: {str(e)[:150]}"})
+
+
 def rodar(post=True, dias=3):
     """Puxa a lista de pedidos do Anota AI e lança no GestãoGPT o que ainda não entrou.
     Devolve um resumo pro painel (não levanta exceção pro chamador)."""
@@ -237,10 +323,12 @@ def rodar(post=True, dias=3):
             page += 1
         res["na_lista"] = len(docs)
         if not docs:
+            _termina(res, post, ah)
             res["segundos"] = round(time.time() - ini, 1)
             return res
 
         refs, oids = ja_importados()
+        rasc = None                     # rascunhos sem emitir: só lê se aparecer pedido pra lançar
         pmap = mapa()
         limite = max((datetime.now(BRT).date() - timedelta(days=dias)).isoformat(), VIRADA)
 
@@ -325,7 +413,10 @@ def rodar(post=True, dias=3):
                 res["novos"].append({"ref": ref, "data": data_brt, "total": total, "venda": None})
                 continue
             try:
-                vid = _lanca_ggpt(ref, oid, det, produtos, descontos, frete, total, pagamentos)
+                if rasc is None:
+                    rasc = rascunhos_abertos()
+                vid = _lanca_ggpt(ref, oid, det, produtos, descontos, frete, total, pagamentos,
+                                  rascunho=rasc.pop(ref, None))
             except Exception as e:
                 res["erros"].append({"ref": ref, "erro": str(e)[:180]})
                 continue
@@ -342,5 +433,16 @@ def rodar(post=True, dias=3):
     except Exception as e:
         res["ok"] = False
         res["erros"].append({"ref": "-", "erro": str(e)[:200]})
+    else:
+        _termina(res, post, ah)
     res["segundos"] = round(time.time() - ini, 1)
     return res
+
+
+def _termina(res, post, ah):
+    if not post:
+        return
+    try:
+        termina_recebimentos(ah, mapa(), res)
+    except Exception as e:
+        res["erros"].append({"ref": "-", "erro": "conferência dos recebimentos do app: " + str(e)[:150]})
