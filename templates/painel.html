@@ -452,7 +452,7 @@ details.ajuda>p{margin-top:6px}
   <details class="ajuda"><summary>Como funciona</summary><p class="note">Esperado = troco inicial + vendas em dinheiro − saídas em dinheiro. <strong>Contado</strong> é o que você conferiu na gaveta no fim do dia. Lembrete: digitar o CONTADO no PDV, não o valor da tela.</p></details>
   <div class="fbox">
     <strong style="font-size:.9rem">✍️ Anotar o fechamento de hoje</strong>
-    <details class="ajuda"><summary>Como contar a gaveta</summary><p class="note" style="margin-top:2px">Conte a gaveta <strong>todo dia</strong> — cédula e moeda. Vá digitando quantas de cada que eu somo sozinho e já jogo no <strong>Contado</strong>. A <strong>abertura vem do sistema</strong> (o troco que você lançou ao abrir o caixa). Quando terminar, clique <strong>Registrar fechamento no sistema</strong> que eu <strong>gravo direto no GestãoGPT</strong> (lanço o ajuste pra o caixa bater) — não precisa mandar no chat.</p></details>
+    <details class="ajuda"><summary>Como contar a gaveta</summary><p class="note" style="margin-top:2px">Conte a gaveta <strong>todo dia</strong> — cédula e moeda. Vá digitando quantas de cada que eu somo sozinho e já jogo no <strong>Contado</strong>. A <strong>abertura vem do sistema</strong> (o troco que você lançou ao abrir o caixa). Quando terminar, clique <strong>Registrar fechamento no sistema</strong> que eu <strong>gravo direto no GestãoGPT</strong> (lanço o ajuste pra o caixa bater) — não precisa mandar no chat. O <strong>esperado se atualiza sozinho</strong> quando você volta pra tela ou começa a contar (a hora do cálculo aparece do lado). Se entrar venda ou saque enquanto você conta, na hora de gravar eu aviso e peço outro clique.</p></details>
     <div class="fform">
       <label>Dia<input type="date" id="f-data" max=""></label>
       <label>Abertura / troco (R$)<input type="number" step="0.01" inputmode="decimal" id="f-abertura" placeholder="0,00"></label>
@@ -2529,7 +2529,10 @@ const dbr2 = s => (s&&s.length>=10) ? s.slice(8,10)+'/'+s.slice(5,7)+'/'+s.slice
       linha='<div style="margin-top:4px">Você contou <b>R$ '+fmt(c)+'</b> → <b style="color:'+cor+'">'+txt+'</b></div>';
     }
     const mo=(FECH_ESP.moedas||0)>0 ? ' · moedas na gaveta: <b>R$ '+fmt(FECH_ESP.moedas)+'</b>' : '';
-    box.innerHTML='<div class="note" style="margin:0">💵 Entrou em dinheiro hoje: <b>R$ '+fmt(FECH_ESP.dinheiro)+'</b> · saídas em dinheiro: <b>R$ '+fmt(FECH_ESP.saidas)+'</b> · abertura (do sistema): <b>R$ '+fmt(FECH_ESP.troco)+'</b>'+mo+' → esperado na gaveta: <b>R$ '+fmt(FECH_ESP.esperado)+'</b></div>'+linha;
+    // hora do cálculo: o dono vê se o esperado é de agora ou de horas atrás
+    const hc=String(FECH_ESP.gerado_em||'').slice(-5);
+    const quando=/^\d\d:\d\d$/.test(hc) ? ' <span style="opacity:.75">(calculado às '+hc+')</span>' : '';
+    box.innerHTML='<div class="note" style="margin:0">💵 Entrou em dinheiro hoje: <b>R$ '+fmt(FECH_ESP.dinheiro)+'</b> · saídas em dinheiro: <b>R$ '+fmt(FECH_ESP.saidas)+'</b> · abertura (do sistema): <b>R$ '+fmt(FECH_ESP.troco)+'</b>'+mo+' → esperado na gaveta: <b>R$ '+fmt(FECH_ESP.esperado)+'</b>'+quando+'</div>'+linha;
   }
   // grava o fechamento DIRETO no sistema (usado pelo botão "Registrar fechamento")
   window.registrarFechamento=function(){
@@ -2562,11 +2565,19 @@ const dbr2 = s => (s&&s.length>=10) ? s.slice(8,10)+'/'+s.slice(5,7)+'/'+s.slice
         '<br><span class="note">Nada foi gravado e sua contagem de R$ '+fmt(cc)+' ficou guardada aqui no navegador (✍️ na tabela abaixo) — tente de novo em alguns segundos.</span>'; });
     });
   };
+  // 10/12/2026: o esperado ficava parado desde a hora em que a tela abriu (o dono abre o painel
+  // cedo e conta a gaveta à noite), então o clique de registrar quase sempre achava o dia mudado.
+  // Agora ele se atualiza sozinho quando o dono volta pra tela ou começa a contar.
+  let FECH_ESP_EM=0, FECH_SEQ=0, FECH_SEQ_OK=0, FECH_VOANDO=0;
   function loadFechHoje(f){
     const dv=(g('f-data')&&g('f-data').value)||'';
     const tv=(g('f-abertura')&&g('f-abertura').value)||'';
     const params=[]; if(f) params.push('fresh=1'); if(dv) params.push('data='+dv); if(tv) params.push('troco='+tv);
+    const meu=++FECH_SEQ; FECH_VOANDO++;
     return fetch('/api/fechamento-hoje'+(params.length?'?'+params.join('&'):'')).then(r=>r.json()).then(d=>{
+      // resposta de um pedido mais antigo que chegou atrasada não passa por cima da mais nova
+      if(meu<FECH_SEQ_OK || typeof d.esperado!=='number') return;
+      FECH_SEQ_OK=meu; FECH_ESP_EM=Date.now();
       FECH_ESP=d; const e=g('f-esperado'); if(e) e.value='R$ '+fmt(d.esperado);
       const ab=g('f-abertura');
       if(ab){
@@ -2574,8 +2585,24 @@ const dbr2 = s => (s&&s.length>=10) ? s.slice(8,10)+'/'+s.slice(5,7)+'/'+s.slice
         else { ab.readOnly=false; ab.title='Sem abertura lançada no sistema nesse dia — digite o troco que uso pra calcular.'; ab.style.background=''; }
       }
       renderFechLive();
-    }).catch(()=>{});
+    }).catch(()=>{}).finally(()=>{ FECH_VOANDO=Math.max(0,FECH_VOANDO-1); });
   }
+  // relê o esperado se o cálculo na tela tem mais de 1 minuto (sem pedir 2 leituras ao mesmo tempo)
+  function fechAtualizaSeVelho(){
+    if(!g('f-contado') || FECH_VOANDO>0) return;
+    if(FECH_ESP_EM && Date.now()-FECH_ESP_EM < 60000) return;
+    loadFechHoje(false);
+  }
+  (function(){
+    const cx=g('f-contado'), fbox=cx && cx.closest('.fbox');
+    if(fbox){
+      // só campo de digitar: tocar no botão de registrar não dispara (ele mesmo relê o dia)
+      fbox.addEventListener('focusin', e=>{ if(e.target && e.target.tagName==='INPUT') fechAtualizaSeVelho(); });
+      fbox.addEventListener('input', fechAtualizaSeVelho);
+    }
+    const gd=g('gaveta-det'); if(gd) gd.addEventListener('toggle', ()=>{ if(gd.open) fechAtualizaSeVelho(); });
+    document.addEventListener('visibilitychange', ()=>{ if(document.visibilityState==='visible') fechAtualizaSeVelho(); });
+  })();
   (function(){
     // guarda a contagem no navegador ENQUANTO o dono digita. Antes ela só era salva no
     // clique de registrar: quando o GestãoClick caiu (01/09/2026) e o registro falhou,
