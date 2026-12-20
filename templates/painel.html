@@ -1938,20 +1938,43 @@ const dbr2 = s => (s&&s.length>=10) ? s.slice(8,10)+'/'+s.slice(5,7)+'/'+s.slice
           msg.innerHTML='<span style="color:var(--crit)">As formas somam R$ '+fmt(soma)+' e a compra é R$ '+fmt(totalCompra)+'. Ajuste os valores.</span>'; return; }
         payload.pagamentos=partes;
       }
+      // compra em dobro (811164, 19/12/2026): depois de um erro a tela não pode dar a entender
+      // que nada entrou. Ela manda conferir o histórico; clicando de novo com os mesmos itens,
+      // o servidor vê que a tentativa anterior já entrou e só completa (não lança outra)
+      const confira=' Confira o histórico de compras aqui embaixo antes de lançar de novo. Se ela não estiver lá, clique em Gerar compra de novo sem mudar nada: o painel não deixa entrar em dobro.';
+      const enviar=extra=>{
       nb.disabled=true; nb.textContent='gravando…';
-      post('/api/compra',payload).then(res=>{
+      post('/api/compra',Object.assign({},payload,extra||{})).then(res=>{
         nb.disabled=false; nb.textContent='Gerar compra';
+        if(res.repetida){
+          loadComprasHist(true);
+          if(confirm('⚠️ Parece repetida: '+res.erro+'\n\nLançar mesmo assim?')) return enviar({forcar_repetida:true});
+          msg.innerHTML='<span style="color:var(--warn)">⚠️ Não lancei: '+esc(res.erro)+'</span>'; return;
+        }
         if(res.ok){
           const conf=(res.conferencia||[]).map(c=>
             '<div style="font-size:.82rem">• <strong>'+esc(c.nome)+'</strong>: entraram <strong>'+fmt0(c.unidades)+' unidades</strong>'+
             ' · custo R$ '+fmt(c.custo_unit)+'/un'+
             (c.corrigido?' <span style="color:var(--warn)">(o sistema tinha colocado '+fmt0(c.entrou_sozinho)+' — corrigi)</span>':'')+'</div>').join('');
-          msg.innerHTML='<span style="color:var(--good)">✅ Compra lançada no sistema ('+res.itens+' item(ns), R$ '+fmt(res.total)+')'+(forma==='Boleto'?' · ficou em contas a pagar':'')+'.</span>'+conf;
+          const avisos=(res.avisos||[]).map(a=>'<div style="font-size:.82rem;color:var(--warn)">⚠️ '+esc(a)+'</div>').join('');
+          msg.innerHTML=(res.completou
+            ? '<span style="color:var(--good)">✅ Essa compra tinha parado no meio na tentativa anterior. Completei só o que faltou, nada entrou em dobro ('+res.itens+' item(ns), R$ '+fmt(res.total)+').</span>'
+            : res.retomada
+            ? '<span style="color:var(--good)">✅ Essa compra já tinha entrado na tentativa anterior (o sistema caiu antes de anotar). Não entrou de novo: só completei o histórico ('+res.itens+' item(ns), R$ '+fmt(res.total)+').</span>'
+            : '<span style="color:var(--good)">✅ Compra lançada no sistema ('+res.itens+' item(ns), R$ '+fmt(res.total)+')'+(forma==='Boleto'?' · ficou em contas a pagar':'')+'.</span>')+avisos+conf;
           localStorage.setItem('distribuidora_compra_itens','[]');
           const t=g('tbl-cp-itens'); if(t) t.innerHTML=''; const ob=g('cp-out-box'); if(ob) ob.innerHTML='';
           loadResumo(true); loadMapa(true); loadComprasHist(true); loadCatalogoVivo(true); loadABC(true);
-        } else { msg.innerHTML='<span style="color:var(--crit)">❌ '+(res.erro||'não consegui lançar')+'</span>'; }
-      }).catch(()=>{ nb.disabled=false; nb.textContent='Gerar compra'; msg.innerHTML='<span style="color:var(--crit)">❌ erro de conexão</span>'; });
+        } else {
+          msg.innerHTML='<span style="color:var(--crit)">❌ '+esc(res.erro||'não consegui lançar')+'</span>'+
+            (res.talvez_entrou?'<div style="font-size:.82rem;color:var(--warn)">⚠️ A compra pode ter entrado em parte.'+confira+'</div>':'');
+          loadComprasHist(true);
+        }
+      }).catch(()=>{ nb.disabled=false; nb.textContent='Gerar compra';
+        msg.innerHTML='<span style="color:var(--crit)">❌ A conexão caiu no meio e a compra pode ter entrado.</span><div style="font-size:.82rem;color:var(--warn)">'+confira+'</div>';
+        loadComprasHist(true); });
+      };
+      enviar();
     });
   })();
 

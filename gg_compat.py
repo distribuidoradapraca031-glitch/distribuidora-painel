@@ -608,37 +608,147 @@ def _compras():
     return [_c_shape(k, r["j"]) for k, r in _ctrl_ler().items() if r["t"] == "compra"]
 
 
+# Compra em dobro (811125 em 07/12 e 811164 em 19/12/2026): o GestãoGPT caía DEPOIS de entrar o estoque
+# e a conta e ANTES do registro no controle. Sem o registro, o número da compra não andava; o dono
+# clicava de novo e tudo entrava outra vez com o mesmo número. Agora: (1) o registro tenta 3 vezes;
+# (2) antes de gravar, olho o que já entrou com esse número. Se esta compra cobre tudo o que entrou
+# (mesmo fornecedor), é a tentativa anterior: entra só o que falta e a conta velha dá lugar à nova.
+# Se entrou coisa que não está nesta, ou é de outro fornecedor, anoto a tentativa antiga no
+# histórico e não gravo, pro dono conferir.
+def _c_entradas(cod, horas=12, paginas=4):
+    """Entradas de estoque "Compra nº X" das últimas horas, já tirado o que foi desfeito: {ID interno: un}."""
+    # DATA vem no horário de Brasília e o servidor roda em UTC
+    corte = time.strftime("%Y-%m-%dT%H:%M", time.gmtime(time.time() - (3 + horas) * 3600))
+    rx = re.compile(rf"compra nº {re.escape(cod)}(\D|$)", re.I)     # "Compra nº X", "Desfaz compra nº X", "Desfaz entrada em dobro da compra nº X"
+    achou = []
+    for page in range(1, paginas + 1):
+        try:
+            itens = _req("GET", f"/estoque/movimentacoes?count=100&page={page}").get("items") or []
+        except Exception:
+            time.sleep(2)      # a conexão com o GestãoGPT às vezes cai no meio: uma segunda chance
+            itens = _req("GET", f"/estoque/movimentacoes?count=100&page={page}").get("items") or []
+        achou += [m for m in itens if rx.search(m.get("OBS") or "")]
+        if len(itens) < 100 or min((m.get("DATA") or "") for m in itens) < corte:
+            break
+    liq = {}
+    for m in achou:
+        sinal = 1 if m.get("TIPOMOV") == "Entrada" else -1
+        liq[m["ID_PRODUTO"]] = round(liq.get(m["ID_PRODUTO"], 0) + sinal * float(m.get("QTDE") or 0), 2)
+    return {p: q for p, q in liq.items() if abs(q) > 0.001}, achou
+
+
+def _c_contas(cod):
+    """Contas "Compra de nº X" (o vencimento pode ter mudado entre as tentativas: olha de 2 meses atrás a 1 ano à frente)."""
+    rx = re.compile(rf"^Compra de nº {re.escape(cod)}(\s|$)")
+    de, ate = (time.strftime("%Y-%m-%d", time.gmtime(time.time() + d * 86400)) for d in (-60, 400))
+    return [c for c in _lista("/pagamentos", {"data_inicio": de, "data_fim": ate}) if rx.match(c.get("descricao") or "")]
+
+
+def _c_anota(rec, cod, k_antigo=""):
+    """Grava o registro da compra no controle (por cima do antigo, quando completa uma que parou no meio).
+    Sem o registro o número não anda e a próxima tentativa entrava em dobro."""
+    regs, k, ultimo = None, None, None
+    for tentativa in range(3):
+        try:
+            if regs is None:       # a leitura falhou: lê de novo; a gravação falhou: regrava o mesmo
+                regs = dict(_ctrl_ler())
+                antigo = regs.get(k_antigo) or {}
+                k = (k_antigo if str((antigo.get("j") or {}).get("codigo")) == cod
+                     else f"i{max([int(x[1:]) for x in regs] or [0]) + 1}")
+                regs[k] = rec
+            _ctrl_grava(regs)
+            return k
+        except Exception as e:
+            ultimo = e
+            time.sleep(3 * (tentativa + 1))
+    raise RuntimeError(f"a compra {cod} entrou no estoque, mas o sistema caiu antes de anotar no histórico ({str(ultimo)[:80]}). "
+                       "Clique em Gerar compra de novo SEM mudar nada: o painel vê que ela já entrou e só completa o histórico.")
+
+
+def _c_anota_sobra(cod, liq, movs):
+    """Anota no histórico uma tentativa antiga que entrou e ficou sem registro (dá pra conferir e excluir pela tela)."""
+    ent = [m for m in movs if m.get("TIPOMOV") == "Entrada"]
+    dia = min((m.get("DATA") or "")[:10] for m in ent) if ent else time.strftime("%Y-%m-%d")
+    linhas = []
+    for pidi, q in liq.items():
+        m = next((m for m in ent if m.get("ID_PRODUTO") == pidi), {})
+        v = float(m.get("VALOR") or 0)
+        linhas.append({"produto_id": _ext(pidi), "nome_produto": (m.get("DESCRICAO") or "").strip(), "quantidade": q,
+                       "valor_custo": v, "valor_total": round(q * v, 2), "detalhes": "tentativa que caiu antes de anotar (recuperada)"})
+    contas = _c_contas(cod)
+    forn = next((c.get("fornecedor_id") for c in contas if c.get("fornecedor_id")), "")
+    nome_f = next((c.get("nome_fornecedor") for c in contas if c.get("nome_fornecedor")), "")
+    total = round(sum(float(c.get("valor") or 0) for c in contas) or sum(x["valor_total"] for x in linhas), 2)
+    return _c_anota({"t": "compra", "j": {"codigo": cod, "data_emissao": dia, "fornecedor_id": forn, "nome_fornecedor": nome_f,
+                                          "nome_situacao": "Confirmada", "valor_total": total, "numero_nfe": "", "produtos": linhas,
+                                          "pagamentos": [{"nome_forma_pagamento": c.get("nome_forma_pagamento") or "", "valor": c.get("valor")} for c in contas],
+                                          "ts": int(time.time()), "recuperada": True}}, cod)
+
+
 def _c_post(body):
     cod, data = str(body.get("codigo") or ""), (body.get("data_emissao") or time.strftime("%Y-%m-%d"))[:10]
     forn = str(body.get("fornecedor_id") or "")
     nome_f = next((f["nome"] for f in _fornecedores() if str(f["id"]) == forn), "")
-    linhas, pags, nomes, erro = [], [], {}, None
+    reg = str(body.get("_registro") or "")      # completar a compra que parou no meio (o app manda o registro dela)
+    quer = {}
+    for w in body.get("produtos") or []:
+        p = w.get("produto", w)
+        quer[_pid(p["produto_id"])] = round(quer.get(_pid(p["produto_id"]), 0) + _un_linha(p), 2)
+    ja, movs_ja = _c_entradas(cod) if cod else ({}, [])
+    contas_ja = _c_contas(cod) if ja else []      # contas que a tentativa anterior deixou com este número
+    outro_forn = bool(contas_ja) and not reg and all(str(c.get("fornecedor_id") or "") != forn for c in contas_ja)
+    if outro_forn or any(q > quer.get(p, 0) + 0.001 for p, q in ja.items()):
+        if reg:
+            raise RuntimeError(f"a compra nº {cod}, que parou no meio, já tem itens que não estão nesta. Confira no histórico de compras: "
+                               "se ela está errada, exclua ela lá e lance esta de novo.")
+        _c_anota_sobra(cod, ja, movs_ja)
+        raise RuntimeError(f"uma tentativa anterior já tinha entrado no estoque com o número {cod}"
+                           f"{' de outro fornecedor' if outro_forn else ' e com itens diferentes destes'}. "
+                           "Anotei ela no histórico de compras: confira lá. Se ela está certa, não precisa lançar de novo "
+                           "(se foi paga com a reserva ou a sobra, me avise pra tirar de lá); se está errada, exclua ela no histórico e lance esta.")
+    resta, entrou_agora = dict(ja), False      # o que já entrou numa tentativa anterior não entra de novo
+    linhas, pags, erro = [], [], None
     try:
         for w in body.get("produtos") or []:
             p = w.get("produto", w)
             un, vt = _un_linha(p), float(p.get("valor_total") or 0)
-            prod = _req("GET", f"/produto/{_pid(p['produto_id'])}")
-            _req("POST", f"/produto/{_pid(p['produto_id'])}/estoque/movimentar",
-                 {"tipo": "entrada", "qtde": un, "valor": round(vt / un, 4) if un else 0, "obs": f"Compra nº {cod}"[:60]})
+            pidi = _pid(p["produto_id"])
+            prod = _req("GET", f"/produto/{pidi}")
+            feito = min(un, resta.get(pidi, 0))
+            resta[pidi] = round(resta.get(pidi, 0) - feito, 3)
+            if un - feito > 0.001:
+                _req("POST", f"/produto/{pidi}/estoque/movimentar",
+                     {"tipo": "entrada", "qtde": round(un - feito, 3), "valor": round(vt / un, 4) if un else 0, "obs": f"Compra nº {cod}"[:60]})
+                entrou_agora = True
             linhas.append({"produto_id": str(p["produto_id"]), "nome_produto": (prod.get("DESCRICAO") or "").strip(), "quantidade": p.get("quantidade"),
                            "valor_custo": p.get("valor_custo"), "valor_total": vt, "detalhes": p.get("detalhes") or ""})
         for w in body.get("pagamentos") or []:
             pg = w.get("pagamento", w)
-            _post("/pagamentos", {"descricao": f"Compra de nº {cod}", "valor": f"{float(pg.get('valor') or 0):.2f}", "data_vencimento": pg.get("data_vencimento") or data,
-                                  "data_competencia": data, "liquidado": pg.get("liquidado", "0"), "data_liquidacao": pg.get("data_liquidacao") or "",
-                                  "plano_contas_id": pg.get("plano_contas_id") or "33015669", "conta_bancaria_id": pg.get("conta_bancaria_id") or BANCO_GC,
-                                  "forma_pagamento_id": pg.get("forma_pagamento_id"), "fornecedor_id": forn, "nome_fornecedor": nome_f, "cadastrado_em": data})
+            v = float(pg.get("valor") or 0)
+            c = next((c for c in contas_ja if abs(float(c.get("valor") or 0) - v) < 0.01), None)
+            if c:
+                contas_ja.remove(c)     # a conta já tinha entrado na tentativa anterior
+            else:
+                _post("/pagamentos", {"descricao": f"Compra de nº {cod}", "valor": f"{v:.2f}", "data_vencimento": pg.get("data_vencimento") or data,
+                                      "data_competencia": data, "liquidado": pg.get("liquidado", "0"), "data_liquidacao": pg.get("data_liquidacao") or "",
+                                      "plano_contas_id": pg.get("plano_contas_id") or "33015669", "conta_bancaria_id": pg.get("conta_bancaria_id") or BANCO_GC,
+                                      "forma_pagamento_id": pg.get("forma_pagamento_id"), "fornecedor_id": forn, "nome_fornecedor": nome_f, "cadastrado_em": data})
             pags.append({"nome_forma_pagamento": NOME_FORMA.get(str(pg.get("forma_pagamento_id")), ""), "valor": pg.get("valor")})
+        for c in contas_ja:     # sobrou conta da tentativa anterior que não bate com esta (ele mudou a compra): esta vale
+            _delete(c["id"])
     except Exception as e:
         erro = str(e)[:150]
-    regs = dict(_ctrl_ler())
-    k = f"i{max([int(x[1:]) for x in regs] or [0]) + 1}"
-    regs[k] = {"t": "compra", "j": {"codigo": cod, "data_emissao": data, "fornecedor_id": forn, "nome_fornecedor": nome_f, "nome_situacao": "Confirmada",
-                                    "valor_total": body.get("valor_total"), "numero_nfe": body.get("numero_nfe") or "", "produtos": linhas, "pagamentos": pags}}
-    _ctrl_grava(regs)
+    j = {"codigo": cod, "data_emissao": data, "fornecedor_id": forn, "nome_fornecedor": nome_f, "nome_situacao": "Confirmada",
+         "valor_total": body.get("valor_total"), "numero_nfe": body.get("numero_nfe") or "", "produtos": linhas, "pagamentos": pags,
+         "ts": int(time.time())}
     if erro:
-        raise RuntimeError(f"a compra {cod} parou no meio ({erro}). Entrou o que está no histórico: confira antes de lançar de novo.")
-    return {"code": 200, "status": "success", "data": {"id": k, "codigo": cod}}
+        j["parou_no_meio"] = erro
+    k = _c_anota({"t": "compra", "j": j}, cod, reg)
+    if erro:
+        raise RuntimeError(f"a compra {cod} parou no meio ({erro}). Clique em Gerar compra de novo SEM mudar nada: "
+                           "o painel completa só o que faltou, sem entrar em dobro.")
+    return {"code": 200, "status": "success", "data": {"id": k, "codigo": cod, "retomada": bool(ja), "entrou_agora": entrou_agora,
+                                                       "ja_entrou": {_ext(p): q for p, q in ja.items()}}}
 
 
 def _c_delete(k):

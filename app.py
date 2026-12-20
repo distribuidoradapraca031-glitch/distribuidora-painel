@@ -3261,6 +3261,38 @@ def _proximo_codigo_compra():
     except Exception:
         return str(810807)
 
+def _compra_repetida(forn, plano, minutos=30):
+    """Compra do mesmo fornecedor gravada há pouco: igual a esta, que parou no meio ou recuperada.
+
+    Segunda trava contra compra em dobro (19/12/2026): quando a tela dá erro depois de a compra
+    já ter sido anotada, o dono clicava de novo e entrava outra, com número novo."""
+    try:
+        comps = gcapi.get_all("/compras")
+    except Exception:
+        return None
+    meus = sorted((str(p["pid"]), round(p["valor"], 2)) for p in plano)
+    un_meus = defaultdict(float)
+    for p in plano:
+        un_meus[str(p["pid"])] += p["units"]
+    agora = time.time()
+    for c in sorted(comps, key=lambda c: -_num(c.get("ts"))):
+        ts = _num(c.get("ts"))
+        if str(c.get("fornecedor_id") or "") != forn or not ts or agora - ts > minutos * 60:
+            continue
+        linhas = [w.get("produto") or w for w in c.get("produtos") or []]
+        deles = sorted((str(x.get("produto_id")), round(_num(x.get("valor_total")), 2)) for x in linhas)
+        un_deles = defaultdict(float)
+        for x in linhas:
+            un_deles[str(x.get("produto_id"))] += gcapi._un_linha(x)
+        motivo = ("parou" if c.get("parou_no_meio") else "recuperada" if c.get("recuperada")
+                  else "igual" if deles == meus else None)
+        if motivo:
+            return {"codigo": str(c.get("codigo")), "id": c.get("id"), "motivo": motivo,
+                    "minutos": max(1, round((agora - ts) / 60)),
+                    # esta compra tem tudo o que a que parou chegou a gravar: dá pra completar ela
+                    "cobre": all(un_meus.get(pid, 0) + 0.001 >= q for pid, q in un_deles.items())}
+    return None
+
 def _produto_bruto(pid):
     """Cadastro do produto direto do GC (sem cache)."""
     p = gcapi.get(f"/produtos/{pid}").get("data")
@@ -3607,21 +3639,49 @@ def api_compra():
             if _banco_da_forma(f):
                 pg["observacao"] = f                  # "PIX Itaú" / "PIX Nubank"
             pagamentos.append({"pagamento": pg})
+    completar = None
+    if not body.get("forcar_repetida"):
+        rep = _compra_repetida(forn, plano)
+        if rep and rep["motivo"] == "parou" and rep["cobre"]:
+            completar = rep      # é a mesma que parou no meio: completa só o que faltou, com o mesmo número
+        elif rep:
+            o_que = {"igual": "tem os mesmos itens e valores",
+                     "parou": "parou no meio com outros itens",
+                     "recuperada": "entrou numa tentativa que caiu antes de anotar"}[rep["motivo"]]
+            return jsonify({"ok": False, "repetida": True, "codigo": rep["codigo"],
+                            "erro": f"a compra nº {rep['codigo']}, desse mesmo fornecedor, foi gravada há "
+                                    f"{rep['minutos']} min e {o_que}. Confira no histórico de compras "
+                                    f"antes: se for a mesma, não precisa lançar de novo."}), 409
     condicao = "a_prazo" if all(p.get("forma") == "Boleto" for p in partes) else "a_vista"
     payload = {
-        "codigo": _proximo_codigo_compra(), "fornecedor_id": forn,
+        "codigo": completar["codigo"] if completar else _proximo_codigo_compra(), "fornecedor_id": forn,
         "data_emissao": data, "situacao_id": "1979927", "condicao_pagamento": condicao,
         "valor_produtos": round(total, 2), "valor_total": round(total, 2),
         "produtos": produtos, "pagamentos": pagamentos,
     }
+    if completar:
+        payload["_registro"] = completar["id"]
     bancos_usados = sorted({p.get("forma") for p in partes if _banco_da_forma(p.get("forma"))})
     if bancos_usados:
         payload["observacoes_interna"] = "Pago no " + " e no ".join(bancos_usados)
     try:
         r = gcapi.post("/compras", payload)
-        if r.get("status") != "success":
-            return jsonify({"ok": False, "erro": str(r.get("data") or r)[:200]}), 502
-        d = r.get("data") or {}
+    except Exception as e:
+        # pode ter entrado em parte: a tela manda conferir o histórico e, se clicar de novo
+        # com os mesmos itens, o gg_compat completa em vez de lançar outra vez
+        _invalida("compras_painel", "catalogo", "resumo", "pagar")
+        return jsonify({"ok": False, "talvez_entrou": True, "erro": str(e)[:300]}), 502
+    if r.get("status") != "success":
+        return jsonify({"ok": False, "erro": str(r.get("data") or r)[:200]}), 502
+    d = r.get("data") or {}
+    # o que uma tentativa anterior já tinha posto no estoque não conta como "entrou agora"
+    # (sem isso a conferência via zero e somava tudo de novo)
+    retomada = bool(d.get("retomada"))
+    ja_entrou = {str(k): _num(v) for k, v in (d.get("ja_entrou") or {}).items()}
+    avisos, conf = [], []
+    # daqui pra baixo a compra JÁ ENTROU: nada pode virar erro na tela, senão o dono
+    # clica de novo e lança outra (foi assim que a 811164 entrou em dobro, 19/12/2026)
+    try:
         # ---- confere o que ENTROU de verdade ----
         # o GC aplica a conversão de compra dele (que a API não enxerga). Então leio o
         # estoque depois: se não entrou o que devia, acerto na hora e gravo o custo
@@ -3639,16 +3699,16 @@ def api_compra():
             else:
                 a["units"] += it["units"]
                 a["valor"] += it["valor"]
-        conf = []
         for it in agreg.values():
             prod = _produto_bruto(it["pid"])
             depois = _num(prod.get("estoque"))
             entrou = round(depois - it["antes"], 2)
+            esperado = round(it["units"] - ja_entrou.get(str(it["pid"]), 0), 2)
             corrigido = False
-            if abs(entrou - it["units"]) > 0.01:
+            if abs(entrou - esperado) > 0.01:
                 gcapi.put(f"/produtos/{it['pid']}", {
                     "nome": prod.get("nome"), "codigo_interno": prod.get("codigo_interno"),
-                    "estoque": str(round(it["antes"] + it["units"], 2))})
+                    "estoque": str(round(it["antes"] + esperado, 2))})
                 corrigido = True
             # custo sempre por unidade (o GC copia o valor da linha, que é do fardo)
             gcapi.put(f"/produtos/{it['pid']}", {
@@ -3659,54 +3719,60 @@ def api_compra():
             conf.append({"nome": prod.get("nome"), "unidades": it["units"],
                          "entrou_sozinho": entrou, "corrigido": corrigido,
                          "custo_unit": round(it["valor"] / it["units"], 4)})
-        # ---- acerta a conta/forma de cada parcela ----
-        # o GC cria os pagamentos da compra sempre na conta CAIXA e, com mais de uma
-        # forma, repete a primeira em todas. Então reescrevo cada parcela com o pote
-        # certo (o PUT exige o body COMPLETO: mandar só um campo zera o valor).
-        try:
-            codigo = str(d.get("codigo") or "")
-            pgs = [x for x in gcapi.get_all("/pagamentos", {"data_inicio": data, "data_fim": data})
-                   if (x.get("descricao") or "") == f"Compra de nº {codigo}"]
-            usados = set()
-            for parte in partes:
-                f = parte.get("forma") or "Caixa"
-                v = round(_num(parte.get("valor")), 2)
-                alvo = next((x for x in pgs if str(x.get("id")) not in usados
-                             and abs(_num(x.get("valor_total")) - v) < 0.01), None)
-                if not alvo:
-                    continue
-                usados.add(str(alvo.get("id")))
-                pot = POTES.get(f)
-                # o banco escolhido (PIX Itaú / PIX Nubank) vai escrito no lançamento: é o
-                # texto que diz de qual conta saiu (sem isso tudo ficava "PIX", 06/12/2026)
-                corpo = {"descricao": _com_banco(_marca_rp(alvo.get("descricao"), f), f), "valor": f"{v:.2f}",
-                         "data_vencimento": (parte.get("vencimento") or data)[:10],
-                         "data_competencia": data, "plano_contas_id": "33015669"}
-                if f == "Boleto":
-                    corpo.update({"liquidado": "0", "forma_pagamento_id": BOLETO_FORMA_ID})
-                else:
-                    corpo.update({"liquidado": "1", "data_liquidacao": data,
-                                  "conta_bancaria_id": pot["conta"],
-                                  "forma_pagamento_id": pot["forma"]})
-                gcapi.put(f"/pagamentos/{alvo.get('id')}", corpo)
-        except Exception:
-            pass   # se falhar, a compra continua válida; só o rótulo do pote fica genérico
-        # a reserva desconta só a parte paga com "Dinheiro" (pode ser parcial agora)
-        em_reserva = round(sum(_num(p.get("valor")) for p in partes
-                               if (p.get("forma") or "Caixa") == "Dinheiro"), 2)
-        if em_reserva > 0:
-            _reserva_saida(em_reserva, f"Compra {d.get('codigo') or ''}".strip(), data)
-        em_sobra = round(sum(_num(p.get("valor")) for p in partes
-                             if (p.get("forma") or "Caixa") == "Sobra"), 2)
-        if em_sobra > 0:
-            _sobra_saida(em_sobra, f"Compra {d.get('codigo') or ''}".strip(), data)
-        _invalida("resumo", "pagar", "catalogo", "reserva", "sobra", "abc", "mapa",
-                  "compras_painel", "fatores_compra", "fardos_confirmados")
-        return jsonify({"ok": True, "id": d.get("id"), "codigo": d.get("codigo"),
-                        "total": round(total, 2), "itens": len(produtos),
-                        "conferencia": conf})
     except Exception as e:
-        return jsonify({"ok": False, "erro": str(e)[:200]}), 502
+        avisos.append(f"não consegui conferir o custo de todos os itens ({str(e)[:80]}); "
+                      "o estoque e a conta entraram")
+    # ---- acerta a conta/forma de cada parcela ----
+    # o GC cria os pagamentos da compra sempre na conta CAIXA e, com mais de uma
+    # forma, repete a primeira em todas. Então reescrevo cada parcela com o pote
+    # certo (o PUT exige o body COMPLETO: mandar só um campo zera o valor).
+    try:
+        codigo = str(d.get("codigo") or "")
+        pgs = [x for x in gcapi.get_all("/pagamentos", {"data_inicio": data, "data_fim": data})
+               if (x.get("descricao") or "") == f"Compra de nº {codigo}"]
+        usados = set()
+        for parte in partes:
+            f = parte.get("forma") or "Caixa"
+            v = round(_num(parte.get("valor")), 2)
+            alvo = next((x for x in pgs if str(x.get("id")) not in usados
+                         and abs(_num(x.get("valor_total")) - v) < 0.01), None)
+            if not alvo:
+                continue
+            usados.add(str(alvo.get("id")))
+            pot = POTES.get(f)
+            # o banco escolhido (PIX Itaú / PIX Nubank) vai escrito no lançamento: é o
+            # texto que diz de qual conta saiu (sem isso tudo ficava "PIX", 06/12/2026)
+            corpo = {"descricao": _com_banco(_marca_rp(alvo.get("descricao"), f), f), "valor": f"{v:.2f}",
+                     "data_vencimento": (parte.get("vencimento") or data)[:10],
+                     "data_competencia": data, "plano_contas_id": "33015669"}
+            if f == "Boleto":
+                corpo.update({"liquidado": "0", "forma_pagamento_id": BOLETO_FORMA_ID})
+            else:
+                corpo.update({"liquidado": "1", "data_liquidacao": data,
+                              "conta_bancaria_id": pot["conta"],
+                              "forma_pagamento_id": pot["forma"]})
+            gcapi.put(f"/pagamentos/{alvo.get('id')}", corpo)
+    except Exception:
+        pass   # se falhar, a compra continua válida; só o rótulo do pote fica genérico
+    # a reserva desconta só a parte paga com "Dinheiro" (pode ser parcial agora)
+    em_reserva = round(sum(_num(p.get("valor")) for p in partes
+                           if (p.get("forma") or "Caixa") == "Dinheiro"), 2)
+    em_sobra = round(sum(_num(p.get("valor")) for p in partes
+                         if (p.get("forma") or "Caixa") == "Sobra"), 2)
+    for valor_pote, saida, nome_pote in ((em_reserva, _reserva_saida, "reserva"),
+                                         (em_sobra, _sobra_saida, "sobra de caixa")):
+        if valor_pote > 0:
+            try:
+                saida(valor_pote, f"Compra {d.get('codigo') or ''}".strip(), data)
+            except Exception as e:
+                avisos.append(f"a compra entrou, mas não consegui tirar R$ {valor_pote:.2f} da "
+                              f"{nome_pote} ({str(e)[:60]}): me avise pra acertar")
+    _invalida("resumo", "pagar", "catalogo", "reserva", "sobra", "abc", "mapa",
+              "compras_painel", "fatores_compra", "fardos_confirmados")
+    return jsonify({"ok": True, "id": d.get("id"), "codigo": d.get("codigo"),
+                    "total": round(total, 2), "itens": len(produtos),
+                    "conferencia": conf, "retomada": retomada,
+                    "completou": retomada and bool(d.get("entrou_agora")), "avisos": avisos})
 
 @app.route("/api/produto")
 @login_required
