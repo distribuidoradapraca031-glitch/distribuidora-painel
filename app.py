@@ -4141,9 +4141,16 @@ GGPT_CTRL_FECH = 405        # produto técnico inativo: a contagem de cada dia, 
 GGPT_CTRL_FECH_HIST = 420     # idem: os 14 dias antes da virada
 FECH_AJUSTE_TAG = "FECHAMENTO "
 
+# 07/12/2026: relia os ~1.000 pagamentos da gaveta desde a virada (22 páginas, ~9 s) a cada tela de
+# caixa. Agora é cópia que só pede o que mudou (gg_compat._Copia); baixa desfeita ou que mudou de
+# conta sai da cópia pelos campos (conferido: SITUACAO "paga" + conta corrente = o filtro antigo).
+_gaveta_pagos = gcapi.nova_copia(
+    "gaveta_pagos", f"/conta-parcela?status=pago&id_conta_corrente={GGPT_CC_GAVETA}", delta="/conta-parcela?status=todos",
+    pertence=lambda x: x.get("SITUACAO") == "paga" and x.get("ID_CONTACORRENTE") == GGPT_CC_GAVETA)
+
 def _ggpt_gaveta_movs():
     out = []
-    for p in _ggpt_todas(f"/conta-parcela?status=pago&id_conta_corrente={GGPT_CC_GAVETA}"):
+    for p in sorted(_gaveta_pagos.lista(), key=lambda p: p["ID"]):
         dia, k = (p.get("DATA_PAGTO") or "")[:10], p.get("CONTA") or {}
         if dia >= FECH_GGPT_DESDE:
             out.append({"dia": dia, "id": k.get("ID") or 0, "tipo": k.get("TIPO"),
@@ -5518,10 +5525,11 @@ def _sync_anota(forcar=False):
 
 
 def _movs_em_dia():
-    """Deixa a cópia das movimentações de estoque em dia aqui no fundo, pra tela não precisar
-    ler as ~93 páginas (ver gg_compat.movimentacoes)."""
-    if gcapi.movimentacoes_motor():
-        print(f"[motor] movimentações relidas por inteiro ({len(gcapi._movs['itens'])})", flush=True)
+    """Deixa as cópias (movimentações de estoque, pedidos, parcelas a receber) em dia aqui no
+    fundo, pra tela só pedir o que mudou (ver gg_compat.movimentacoes e gg_compat._Copia)."""
+    relidas = gcapi.copias_motor()
+    if relidas:
+        print(f"[motor] relido por inteiro: {', '.join(relidas)}", flush=True)
 
 
 def _sync_loop():

@@ -14,7 +14,7 @@ Registro só do painel ([RES±], [SOB±], [SALDO], [NI], [GELO…], valor zero) 
 senão aparece como conta a pagar na tela do dono: fica no controle (produtos técnicos inativos
 CONTROLE PAINEL n, um JSON cortado em pedaços de 2.400 letras), com id "i<numero>".
 """
-import base64, json, os, re, threading, time, urllib.error, urllib.parse, urllib.request, zlib
+import base64, datetime, json, os, re, threading, time, urllib.error, urllib.parse, urllib.request, zlib
 import gclient as _gc
 from gclient import _tok   # noqa: F401 (o app usa gcapi._tok)
 
@@ -148,10 +148,53 @@ def _ctrl_ids(fresco=False):
     # principal e herdava a lista velha dele (68 pedaços quando já eram 70). Lendo só 68, o JSON vinha
     # cortado e toda tela que usa o controle quebrava (compra, reserva, contas; 10/11/2026)
     if _ctrl["ids"] is None or fresco:
-        q = urllib.parse.quote(CTRL_NOME)
-        _ctrl["ids"] = sorted(p["ID"] for p in _todas(f"/produto?inativo=true&descricao={q}")
-                              if (p.get("DESCRICAO") or "").startswith(CTRL_NOME))
+        _ctrl_lista()
     return _ctrl["ids"]
+
+
+# 07/12/2026: o controle passou de 100 pedaços e reler todos a cada 2 min custava ~18 s por tela.
+# A lista dos produtos técnicos (1 leitura, 0,3 s) traz a DATAALT de cada pedaço: só relê o pedaço
+# cuja data mudou. Pedaço alterado nos últimos 2 min não é confiado (duas gravações no mesmo
+# segundo teriam a mesma data) e é relido na próxima. Cópia em /tmp pros dois processos.
+CTRL_ARQ = os.path.join(os.environ.get("TMPDIR") or "/tmp", "ggpt_ctrl.json")
+_ctrl_alt = {}      # pedaço -> DATAALT do texto que está em _ctrl_txt (None = reler na próxima)
+
+
+def _ctrl_lista():
+    q = urllib.parse.quote(CTRL_NOME)
+    itens = [p for p in _todas(f"/produto?inativo=true&descricao={q}") if (p.get("DESCRICAO") or "").startswith(CTRL_NOME)]
+    _ctrl["ids"] = sorted(p["ID"] for p in itens)
+    return {p["ID"]: p.get("DATAALT") for p in itens}
+
+
+def _ctrl_recente(d):
+    try:
+        quando = datetime.datetime.strptime((d or "")[:19], "%Y-%m-%dT%H:%M:%S")
+    except ValueError:
+        return True
+    return (_agora_brt().replace(tzinfo=None) - quando).total_seconds() < 120
+
+
+def _ctrl_do_arquivo(alt):
+    try:
+        with open(CTRL_ARQ) as f:
+            d = json.load(f)
+    except (OSError, ValueError):
+        return
+    for pid, (dalt, t) in d.items():
+        pid = int(pid)
+        if dalt and dalt == alt.get(pid) and _ctrl_alt.get(pid) != dalt:
+            _ctrl_txt[pid], _ctrl_alt[pid] = t, dalt
+
+
+def _ctrl_pro_arquivo():
+    tmp = f"{CTRL_ARQ}.{os.getpid()}"
+    try:
+        with open(tmp, "w") as f:
+            json.dump({pid: [_ctrl_alt.get(pid), _ctrl_txt[pid]] for pid in _ctrl["ids"] if _ctrl_alt.get(pid)}, f)
+        os.replace(tmp, CTRL_ARQ)
+    except (OSError, KeyError):
+        pass
 
 
 def _ctrl_ler():
@@ -159,21 +202,29 @@ def _ctrl_ler():
     def ler():
         from concurrent.futures import ThreadPoolExecutor
         for tentativa in range(2):
-            ids = _ctrl_ids(fresco=True)
+            alt = _ctrl_lista()
+            ids = _ctrl["ids"]
+            _ctrl_do_arquivo(alt)
+            faltam = [pid for pid in ids if pid not in _ctrl_txt or not alt.get(pid) or _ctrl_alt.get(pid) != alt[pid]]
             # 70 pedaços um atrás do outro levavam 19 s; somando as releituras da compra, passava dos
             # 120 s do gunicorn e o worker morria no meio (compra 811058, 10/11/2026). Em paralelo: ~3 s
             with ThreadPoolExecutor(6) as ex:
-                txts = list(ex.map(lambda pid: _req("GET", f"/produto/{pid}").get("INFOADICIONAL") or "", ids))
-            for pid, t in zip(ids, txts):
-                _ctrl_txt[pid] = t
-            txt = "".join(txts)
+                lidos = list(ex.map(lambda pid: _req("GET", f"/produto/{pid}"), faltam))
+            for pid, r in zip(faltam, lidos):
+                d = r.get("DATAALT")
+                _ctrl_txt[pid] = r.get("INFOADICIONAL") or ""
+                _ctrl_alt[pid] = None if _ctrl_recente(d) else d
+            if faltam:
+                _ctrl_pro_arquivo()
+            txt = "".join(_ctrl_txt[pid] for pid in ids)
             try:
                 return json.loads(_txt(txt), strict=False) if txt.strip() else {}
             except ValueError:
+                _ctrl_alt.clear()      # na segunda volta relê todos os pedaços
                 if tentativa:
                     raise RuntimeError("o controle do painel veio quebrado do GestãoGPT; tente de novo em 1 minuto")
                 time.sleep(3)    # alguém pode estar no meio de uma gravação
-    return _guarda("ctrl", 120, ler)
+    return _guarda("ctrl", 30, ler)
 
 
 def _ctrl_grava(regs):
@@ -190,6 +241,7 @@ def _ctrl_grava(regs):
         if _ctrl_txt.get(pid) != t:
             _req("PUT", f"/produto/{pid}", {"infoadicional": t})
             _ctrl_txt[pid] = t
+            _ctrl_alt[pid] = None      # a data nova ainda não sei: relê esse pedaço na próxima leitura
     _limpa()
     with _memo_lock:     # acabei de gravar: já sei o que está lá, não precisa reler os 70 pedaços
         _memo["ctrl"] = (time.time(), json.loads(txt))
@@ -377,11 +429,130 @@ def _delete(rid):
 
 # ---- vendas ----
 VIRADA = "2026-10-30"
+_TMP = os.environ.get("TMPDIR") or "/tmp"
+
+
+def _agora_brt():
+    return datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=-3)))
+
+
+# ---- cópias que só pedem o que mudou (07/12/2026) ----
+# Toda tela com venda relia TODOS os pedidos e TODAS as parcelas a receber desde a virada (26 + 28
+# páginas, ~23 s) só pra saber o que aconteceu hoje. Agora a lista fica guardada e cada leitura
+# pede ao GestãoGPT só o que foi criado ou alterado desde a última (filtro alterado_desde,
+# conferido em 07/12/2026: pega venda nova, baixa, estorno e cancelamento). O que é antigo fica
+# travado, mas nunca velho: se mudar, o filtro traz. Pede sempre os últimos 5 min de novo (relógio
+# deles e gravação em andamento). Apagado não aparece no filtro: o motor confere a contagem a cada
+# volta e relê tudo quando não bate, e de 6 em 6 h. A cópia fica num arquivo em /tmp que o processo
+# do motor e o da tela aproveitam.
+class _Copia:
+    """delta/pertence: quando a lista é de um recorte que muda (ex.: pago na gaveta), o que mudou
+    é pedido sem o recorte e cada item entra ou SAI da cópia pelos campos (baixa desfeita sai)."""
+    def __init__(self, nome, caminho, delta=None, pertence=None):
+        self.nome, self.caminho, self.delta, self.pertence = nome, caminho, delta, pertence
+        self.arq = os.path.join(_TMP, f"ggpt_{nome}.json")
+        self.itens, self.marca, self.completa_em, self.arq_mtime = {}, "", 0.0, 0.0
+        self.lock = threading.Lock()
+
+    def _do_arquivo(self):
+        try:
+            mt = os.path.getmtime(self.arq)
+            if mt == self.arq_mtime:
+                return
+            with open(self.arq) as f:
+                d = json.load(f)
+            self.arq_mtime = mt
+            if d.get("marca", "") > self.marca:        # o outro processo está mais em dia
+                self.itens = {x["ID"]: x for x in d["itens"]}
+                self.marca, self.completa_em = d["marca"], d.get("completa_em", 0.0)
+        except (OSError, ValueError, KeyError, TypeError):
+            pass
+
+    def _pro_arquivo(self):
+        tmp = f"{self.arq}.{os.getpid()}"
+        try:
+            with open(tmp, "w") as f:
+                json.dump({"marca": self.marca, "completa_em": self.completa_em,
+                           "itens": list(self.itens.values())}, f)
+            os.replace(tmp, self.arq)
+            self.arq_mtime = os.path.getmtime(self.arq)
+        except OSError:
+            pass
+
+    def _completa(self):
+        marca = (_agora_brt() - datetime.timedelta(minutes=5)).strftime("%Y-%m-%dT%H:%M:%S")
+        self.itens = {x["ID"]: x for x in _todas(self.caminho)}
+        self.marca, self.completa_em = marca, time.time()
+        self._pro_arquivo()
+
+    def _novas(self):
+        marca = (_agora_brt() - datetime.timedelta(minutes=5)).strftime("%Y-%m-%dT%H:%M:%S")
+        for x in _todas(f"{self.delta or self.caminho}&alterado_desde={self.marca}"):
+            if self.pertence is None or self.pertence(x):
+                self.itens[x["ID"]] = x
+            else:
+                self.itens.pop(x["ID"], None)
+        self.marca = max(self.marca, marca)
+        self._pro_arquivo()
+
+    def lista(self):
+        """A lista inteira em dia. A tela só relê tudo se ainda não existe cópia nenhuma."""
+        with self.lock:
+            self._do_arquivo()
+            if self.itens:
+                self._novas()
+            else:
+                self._completa()
+            return list(self.itens.values())
+
+    def motor(self):
+        """Volta do motor: em dia; relê tudo se passou de 6 h ou se a contagem não bate (apagaram)."""
+        with self.lock:
+            self._do_arquivo()
+            if self.itens and time.time() - self.completa_em < MOVS_COMPLETA_H * 3600:
+                self._novas()
+                total = _req("GET", f"{self.caminho}&count=1&page=1").get("total")
+                if total == len(self.itens):
+                    return False
+            self._completa()
+            return True
+
+    def renova_trava(self):
+        self.lock = threading.Lock()
+
+
+_pedidos = _Copia("pedidos", f"/pedido?situacao=todos&pdv=todos&data_de={VIRADA}&data_ate=2999-12-31")
+_parcelas_rec = _Copia("parcelas_receber", f"/conta-parcela?tipo=receber&status=todos&data_venc_inicio={VIRADA}")
+_COPIAS = [_pedidos, _parcelas_rec]
+
+
+def nova_copia(nome, caminho, delta=None, pertence=None):
+    c = _Copia(nome, caminho, delta, pertence)
+    _COPIAS.append(c)
+    return c
+# trava nova no worker que nasce de fork (ver _movs_lock_novo)
+os.register_at_fork(after_in_child=lambda: [c.renova_trava() for c in _COPIAS])
+
+
+def copias_motor():
+    """O motor deixa todas as cópias em dia (as telas só pedem o que mudou). Devolve o que foi relido por inteiro."""
+    relidas = []
+    if movimentacoes_motor():
+        relidas.append(f"movimentações ({len(_movs['itens'])})")
+    for c in _COPIAS:
+        if c.motor():
+            relidas.append(f"{c.nome} ({len(c.itens)})")
+    return relidas
 
 
 # ---- histórico do GC, congelado aqui (scripts/gestaogpt_congela_hist.py) ----
 # O GC venceu: nada aqui pergunta mais pra ele. Um erro ao ler sobe de propósito, assim os
 # gráficos ficam com a última foto boa em vez de redesenhar o ano sem o histórico.
+# 07/12/2026: como nunca muda, fica num arquivo em /tmp (lido uma vez por serviço ligado, não de
+# 6 em 6 h por processo) e os pedaços são lidos em paralelo (eram um por um, ~34 s).
+HIST_ARQ = os.path.join(_TMP, "ggpt_hist_gc.json")
+
+
 def hist_ids():
     q = urllib.parse.quote(HIST_NOME)
     return sorted(p["ID"] for p in _todas(f"/produto?inativo=true&descricao={q}") if (p.get("DESCRICAO") or "").startswith(HIST_NOME))
@@ -389,9 +560,25 @@ def hist_ids():
 
 def hist_gc():
     def ler():
-        txt = "".join(_req("GET", f"/produto/{pid}").get("INFOADICIONAL") or "" for pid in hist_ids())
-        return json.loads(zlib.decompress(base64.b64decode(txt)))
-    return _guarda("hist_gc", 21600, ler)
+        try:
+            with open(HIST_ARQ) as f:
+                return json.load(f)
+        except (OSError, ValueError):
+            pass
+        from concurrent.futures import ThreadPoolExecutor
+        ids = hist_ids()
+        with ThreadPoolExecutor(6) as ex:
+            txt = "".join(ex.map(lambda pid: _req("GET", f"/produto/{pid}").get("INFOADICIONAL") or "", ids))
+        dado = json.loads(zlib.decompress(base64.b64decode(txt)))
+        try:
+            tmp = f"{HIST_ARQ}.{os.getpid()}"
+            with open(tmp, "w") as f:
+                json.dump(dado, f)
+            os.replace(tmp, HIST_ARQ)
+        except OSError:
+            pass
+        return dado
+    return _guarda("hist_gc", 86400, ler)
 
 
 def _hist_vendas(tipo, de, ate):
@@ -427,8 +614,11 @@ def _vendas(params):
     if ate < VIRADA:
         return out
     ini = max(de, VIRADA)
-    peds = _guarda(f"ped{ini}{ate}", 30, lambda: _todas(f"/pedido?situacao=todos&pdv=todos&data_de={ini}&data_ate={ate}"))
-    parc = _guarda("parc_rec", 30, lambda: _todas(f"/conta-parcela?tipo=receber&status=todos&data_venc_inicio={ini}"))
+    # das cópias que só pedem o que mudou; mesmo recorte e mesma ordem que o GestãoGPT devolvia
+    peds = sorted((p for p in _guarda("pedidos", 20, _pedidos.lista) if ini <= (p.get("DATA") or "")[:10] <= ate),
+                  key=lambda p: -p["ID"])
+    parc = sorted((p for p in _guarda("parc_rec", 20, _parcelas_rec.lista) if (p.get("DATA_VENC") or "")[:10] >= ini),
+                  key=lambda p: p["ID"])
     por = {}
     for p in parc:
         k = p.get("CONTA") or {}
