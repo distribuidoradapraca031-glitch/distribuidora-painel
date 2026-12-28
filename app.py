@@ -5291,8 +5291,42 @@ def api_recurso_proprio():
                           "valor": _num(p.get("valor_total")) or _num(p.get("valor"))})
         itens.sort(key=lambda x: x["data"] or "9999")
         return {"itens": itens, "total": round(sum(i["valor"] for i in itens), 2),
-                "n": len(itens), "mes": mes, "gerado_em": time.strftime("%d/%m/%Y %H:%M")}
+                "n": len(itens), "mes": mes, "saldo_socio": _saldo_socio(pgs),
+                "gerado_em": time.strftime("%d/%m/%Y %H:%M")}
     return jsonify(cached("recurso_proprio", 60, build))
+
+# ---- SALDO DO VICTOR COM A LOJA (28/12/2026, pedido do dono) ----
+# "Coloca minha retirada como valor positivo, aí ele vai descontando conforme eu for tirando."
+# Conta corrida desde 01/12/2026: o que ele COLOCOU na loja (aporte do sócio que entrou no
+# banco ou na gaveta + conta paga com o dinheiro dele, [RP]) menos o que ele TIROU (tudo
+# lançado como "Retirada do sócio (Victor)"). Positivo = a loja está devendo pra ele.
+SOCIO_SALDO_DESDE = "2026-12-01"
+
+def _saldo_socio(pgs):
+    tirou = colocou_rp = 0.0
+    n_ret = 0
+    for p in pgs:
+        d = p.get("descricao") or ""
+        v = _num(p.get("valor_total")) or _num(p.get("valor"))
+        if d.startswith(RP_TAG):
+            if (p.get("data_competencia") or p.get("data_vencimento") or "")[:10] >= SOCIO_SALDO_DESDE:
+                colocou_rp += v
+            continue
+        if str(p.get("liquidado")) != "1" or _eh_interno(d):
+            continue
+        if (p.get("data_liquidacao") or p.get("data_vencimento") or "")[:10] < SOCIO_SALDO_DESDE:
+            continue
+        if _cat_marcada(d) == "Retirada do sócio (Victor)":
+            tirou += v
+            n_ret += 1
+    aportes = 0.0
+    for r in gcapi.get_all("/recebimentos", {"data_inicio": SOCIO_SALDO_DESDE, "data_fim": _hoje()}):
+        if "Aporte do sócio" in (r.get("descricao") or ""):
+            aportes += _num(r.get("valor_total")) or _num(r.get("valor"))
+    colocou = round(aportes + colocou_rp, 2)
+    return {"desde": SOCIO_SALDO_DESDE, "aportes": round(aportes, 2), "rp": round(colocou_rp, 2),
+            "colocou": colocou, "tirou": round(tirou, 2), "n_retiradas": n_ret,
+            "saldo": round(colocou - tirou, 2)}
 
 @app.route("/api/reserva", methods=["GET", "POST"])
 @login_required

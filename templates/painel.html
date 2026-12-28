@@ -583,7 +583,7 @@ details.ajuda>p{margin-top:6px}
   <div class="eyebrow">Recurso próprio · dinheiro do Victor</div>
   <h2>Pago com recurso próprio — <span id="rp-mes"></span></h2>
   <div id="rp-total-box" style="margin:8px 0"></div>
-  <details class="ajuda"><summary>Como funciona</summary><p class="note">Pagamentos que você fez com o <strong>seu dinheiro</strong>. Fica <strong>separado de propósito</strong>: NÃO entra no caixa, nem no banco, nem no "Total gasto no mês" da loja (quadro de cima) — é só pra você saber quanto colocou do bolso. <strong>Só no painel</strong> (não criei nada no GestãoGPT).</p></details>
+  <details class="ajuda"><summary>Como funciona</summary><p class="note">Pagamentos que você fez com o <strong>seu dinheiro</strong>. Fica <strong>separado de propósito</strong>: NÃO entra no caixa, nem no banco, nem no "Total gasto no mês" da loja (quadro de cima) — é só pra você saber quanto colocou do bolso. <strong>Só no painel</strong> (não criei nada no GestãoGPT).</p><p class="note"><strong>Seu saldo com a loja</strong> (desde 01/12/2026): o que você colocou (aporte do sócio + conta paga do seu bolso) menos tudo que está lançado como <strong>Retirada do sócio (Victor)</strong>. Positivo = a loja está devendo pra você; cada retirada nova desconta sozinha.</p></details>
   <div class="tblwrap" id="tbl-rp" style="margin:8px 0"></div>
   <div class="lc-atalho" style="margin-top:10px"><button class="lc-btn mini" data-lc="saida:pago" type="button">↓ Lançar pagamento do meu bolso</button>
   <span class="note" style="margin:0">no <b>＋ Lançar → Saída</b>, escolha "Do meu bolso" em <b>de onde saiu</b>.</span></div>
@@ -2275,7 +2275,14 @@ const dbr2 = s => (s&&s.length>=10) ? s.slice(8,10)+'/'+s.slice(5,7)+'/'+s.slice
     const MN=['janeiro','fevereiro','março','abril','maio','junho','julho','agosto','setembro','outubro','novembro','dezembro'];
     if(g('rp-mes')) g('rp-mes').textContent=MN[parseInt((d.mes||'').slice(5,7),10)-1]||'';
     const tb=g('rp-total-box');
-    if(tb) tb.innerHTML='<div style="font-size:1.5rem;font-weight:800;line-height:1.1">R$ '+fmt(d.total)+'</div>'+
+    const s=d.saldo_socio;
+    const saldoHtml=s?('<div style="border:1px solid var(--line);border-radius:10px;padding:10px 12px;margin:0 0 12px">'+
+      '<div class="note" style="margin:0 0 2px">Seu saldo com a loja desde '+dbr(s.desde)+'</div>'+
+      '<div style="font-size:1.9rem;font-weight:800;line-height:1.05;color:'+(s.saldo<0?'var(--crit)':'inherit')+'">R$ '+fmt(Math.abs(s.saldo))+'</div>'+
+      '<div class="note" style="margin:3px 0 0">'+(s.saldo>=0?'a seu favor: vai descontando conforme você tira':'você tirou isso a mais do que colocou')+'</div>'+
+      '<div class="note" style="margin:6px 0 0">Colocou R$ '+fmt(s.colocou)+' (aporte R$ '+fmt(s.aportes)+' + pago do bolso R$ '+fmt(s.rp)+') · tirou R$ '+fmt(s.tirou)+' ('+s.n_retiradas+' retiradas)</div>'+
+      '</div>'):'';
+    if(tb) tb.innerHTML=saldoHtml+'<div style="font-size:1.5rem;font-weight:800;line-height:1.1">R$ '+fmt(d.total)+'</div>'+
       '<div class="note" style="margin:3px 0 0">'+(d.n||0)+' pagamento(s) com seu dinheiro neste mês · separado do caixa</div>';
     const box=g('tbl-rp'); if(!box) return;
     if(!d.itens||!d.itens.length){ box.innerHTML='<p class="note" style="margin:0">Nada lançado ainda neste mês.</p>'; return; }
