@@ -4615,6 +4615,18 @@ def _gastos_mes_build():
         lanc.setdefault(cat, []).append({
             "id": p.get("id"), "data": (p.get("data_liquidacao") or "")[:10],
             "valor": round(val, 2), "forma": _rotulo_forma(p), "nota": nota})
+    # a retirada do Victor vem descontada do que ele colocou na loja (aporte + recurso
+    # próprio): enquanto o saldo dele for positivo, a linha mostra o saldo a favor e não
+    # pesa no total. Se der erro aqui, a linha fica como antes (soma cheia).
+    socio = None
+    if "Retirada Victor" in buckets:
+        try:
+            socio = _socio_no_mes(pgs, mes, buckets["Retirada Victor"])
+        except Exception:
+            socio = None
+        if socio:
+            buckets["Retirada Victor"] = socio["liquido"]
+            lanc.setdefault("Retirada Victor", []).extend(socio.pop("lanc"))
     for L in lanc.values():
         L.sort(key=lambda x: (x["data"], str(x["id"])), reverse=True)   # mais recente primeiro
     # teto: a linha mostra o das categorias que caem nela (Lanches = lanche, almoço e padaria)
@@ -4631,7 +4643,8 @@ def _gastos_mes_build():
         return bool(it and not it["ativa"] and not buckets[k] and not da_linha.get(k))
     # "cat" = o nome que o dono deu pra categoria em Minhas categorias
     itens = [{"cat": _cat_nome(k), "total": round(buckets[k], 2), "fixo": True,
-              "lancamentos": lanc.get(k, []), "tetos": da_linha.get(k, [])}
+              "lancamentos": lanc.get(k, []), "tetos": da_linha.get(k, []),
+              **({"socio": socio} if k == "Retirada Victor" and socio else {})}
              for k in RESUMO_FIXOS if not _escondida(k)]
     itens += sorted([{"cat": _cat_nome(k), "total": round(v, 2), "fixo": False,
                       "lancamentos": lanc.get(k, []), "tetos": da_linha.get(k, [])}
@@ -5301,6 +5314,58 @@ def api_recurso_proprio():
 # banco ou na gaveta + conta paga com o dinheiro dele, [RP]) menos o que ele TIROU (tudo
 # lançado como "Retirada do sócio (Victor)"). Positivo = a loja está devendo pra ele.
 SOCIO_SALDO_DESDE = "2026-12-01"
+
+def _socio_colocou(pgs):
+    """Cada vez que o Victor COLOCOU dinheiro na loja desde SOCIO_SALDO_DESDE: o aporte do
+    sócio (recebimento) e a conta paga com o dinheiro dele ([RP])."""
+    out = []
+    for p in pgs:
+        d = p.get("descricao") or ""
+        if not d.startswith(RP_TAG):
+            continue
+        dt = (p.get("data_competencia") or p.get("data_vencimento") or "")[:10]
+        if dt >= SOCIO_SALDO_DESDE:
+            out.append({"id": p.get("id"), "data": dt, "valor": round(_num(p.get("valor_total")) or _num(p.get("valor")), 2),
+                        "forma": "pago do seu bolso", "nota": _nota_conta(p).replace(RP_TAG, "").strip()})
+    for r in gcapi.get_all("/recebimentos", {"data_inicio": SOCIO_SALDO_DESDE, "data_fim": _hoje()}):
+        d = r.get("descricao") or ""
+        if "Aporte do sócio" not in d:
+            continue
+        dt = (r.get("data_liquidacao") or r.get("data_competencia") or r.get("data_vencimento") or "")[:10]
+        nota = re.sub(r"^ENTRADA AVULSA\s*[—-]\s*Aporte do sócio\s*[—-]\s*", "", d).strip()
+        out.append({"id": r.get("id"), "data": dt, "valor": round(_num(r.get("valor_total")) or _num(r.get("valor")), 2),
+                    "forma": "aporte", "nota": nota})
+    return out
+
+def _socio_no_mes(pgs, mes, tirou_mes):
+    """A linha da retirada do Victor no "Total gasto no mês", descontada do que ele colocou
+    (pedido dele, 29/12/2026: "minha retirada ainda tá 4.000 e cacetada"). Primeiro gasta o
+    crédito que sobrou dos meses anteriores, depois o que ele colocou no mês; só o que
+    passar disso conta como retirada. `liquido` é o que entra no total do mês."""
+    if mes < SOCIO_SALDO_DESDE[:7]:
+        return None
+    ini = mes + "-01"
+    col = _socio_colocou(pgs)
+    colocou_antes = sum(c["valor"] for c in col if c["data"] < ini)
+    colocou_mes = sum(c["valor"] for c in col if c["data"][:7] == mes)
+    tirou_antes = 0.0
+    for p in pgs:      # mesma régua da linha (pago, não é sangria nem quebra nem mercadoria)
+        dl = (p.get("data_liquidacao") or "")[:10]
+        if not (SOCIO_SALDO_DESDE <= dl < ini) or str(p.get("liquidado")) != "1":
+            continue
+        desc = (p.get("descricao") or "").strip()
+        if _eh_mercadoria(desc) or desc.upper().startswith("SANGRIA") \
+                or (p.get("nome_plano_conta") or "") == "Ajuste de caixa":
+            continue
+        if _cat_resumo(p) == "Retirada Victor":
+            tirou_antes += _num(p.get("valor_total")) or _num(p.get("valor"))
+    credito_antes = max(0.0, colocou_antes - tirou_antes)
+    liquido = max(0.0, tirou_mes - (credito_antes + colocou_mes))
+    lanc = [{"id": c["id"], "data": c["data"], "valor": c["valor"], "forma": c["forma"],
+             "nota": c["nota"], "colocou": True} for c in col if c["data"][:7] == mes]
+    return {"desde": SOCIO_SALDO_DESDE, "tirou": round(tirou_mes, 2), "colocou": round(colocou_mes, 2),
+            "credito_antes": round(credito_antes, 2), "liquido": round(liquido, 2),
+            "saldo": round(colocou_antes - tirou_antes + colocou_mes - tirou_mes, 2), "lanc": lanc}
 
 def _saldo_socio(pgs):
     tirou = colocou_rp = 0.0
