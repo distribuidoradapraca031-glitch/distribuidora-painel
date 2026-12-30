@@ -5315,13 +5315,20 @@ def api_recurso_proprio():
 # lançado como "Retirada do sócio (Victor)"). Positivo = a loja está devendo pra ele.
 SOCIO_SALDO_DESDE = "2026-12-01"
 
+def _rp_do_victor(desc):
+    """Conta paga do bolso do VICTOR. O dinheiro do Igor também leva [RP] ("o Igor pagou do
+    bolso (devolver ao Igor)"), mas não é do Victor: fica fora do saldo dele com a loja
+    (pedido dele, 30/12/2026, Ambev 811202 paga pelo Igor)."""
+    d = desc or ""
+    return d.startswith(RP_TAG) and "IGOR" not in d.upper()
+
 def _socio_colocou(pgs):
     """Cada vez que o Victor COLOCOU dinheiro na loja desde SOCIO_SALDO_DESDE: o aporte do
-    sócio (recebimento) e a conta paga com o dinheiro dele ([RP])."""
+    sócio (recebimento) e a conta paga com o dinheiro dele ([RP], tirando o do Igor)."""
     out = []
     for p in pgs:
         d = p.get("descricao") or ""
-        if not d.startswith(RP_TAG):
+        if not _rp_do_victor(d):
             continue
         dt = (p.get("data_competencia") or p.get("data_vencimento") or "")[:10]
         if dt >= SOCIO_SALDO_DESDE:
@@ -5374,7 +5381,7 @@ def _saldo_socio(pgs):
         d = p.get("descricao") or ""
         v = _num(p.get("valor_total")) or _num(p.get("valor"))
         if d.startswith(RP_TAG):
-            if (p.get("data_competencia") or p.get("data_vencimento") or "")[:10] >= SOCIO_SALDO_DESDE:
+            if _rp_do_victor(d) and (p.get("data_competencia") or p.get("data_vencimento") or "")[:10] >= SOCIO_SALDO_DESDE:
                 colocou_rp += v
             continue
         if str(p.get("liquidado")) != "1" or _eh_interno(d):
